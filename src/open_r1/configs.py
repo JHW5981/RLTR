@@ -165,6 +165,12 @@ class GRPOConfig(trl.GRPOConfig):
         metadata={"help": ("The group to store runs under.")},
     )
 
+    # 新加的参数
+    mode: str = field(
+        default="from_local_qwen3_5",
+        metadata={"help": "The mode to use for the model. Possible values: 'from_auto', 'from_local_qwen3_5'."},
+    )
+
 
 @dataclass
 class SFTConfig(trl.SFTConfig):
