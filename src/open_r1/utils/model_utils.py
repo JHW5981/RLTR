@@ -1,9 +1,34 @@
+import logging
+
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizer
 
 from trl import ModelConfig, get_kbit_device_map, get_quantization_config
 
 from ..configs import GRPOConfig, SFTConfig
+
+logger = logging.getLogger(__name__)
+
+
+def _adjust_liger_config_for_local_qwen3vl(training_args: SFTConfig | GRPOConfig) -> None:
+    """
+    Liger's Qwen3-VL patch does strict isinstance checks against transformers classes.
+    Our local `models.qwen3_vl.*` classes fail that check, so disable only rms_norm patch.
+    """
+    if not getattr(training_args, "use_liger_kernel", False):
+        return
+    if getattr(training_args, "mode", None) != "from_local_qwen3vl":
+        return
+
+    liger_cfg = dict(getattr(training_args, "liger_kernel_config", None) or {})
+    if liger_cfg.get("rms_norm", True):
+        liger_cfg["rms_norm"] = False
+        training_args.liger_kernel_config = liger_cfg
+        logger.warning(
+            "Detected local Qwen3-VL class path with Liger enabled; set "
+            "`liger_kernel_config.rms_norm=False` to avoid class identity mismatch."
+        )
+
 
 def get_tokenizer(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) -> PreTrainedTokenizer:
     """Get the tokenizer for the model."""
@@ -20,6 +45,11 @@ def get_tokenizer(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig
         tokenizer = Qwen3_5Tokenizer.from_pretrained(model_args.model_name_or_path)
         if training_args.chat_template is not None:
             tokenizer.chat_template = training_args.chat_template
+    elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3.5模型
+        from models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+        tokenizer = Qwen3VLProcessor.from_pretrained(model_args.model_name_or_path)
+        if training_args.chat_template is not None:
+            tokenizer.tokenizer.chat_template = training_args.chat_template
     else:
         raise ValueError(f"Cannot import tokenizer from invalid mode: {training_args.mode}")
     return tokenizer
@@ -27,6 +57,8 @@ def get_tokenizer(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig
 
 def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) -> AutoModelForCausalLM:
     """Get the model"""
+    _adjust_liger_config_for_local_qwen3vl(training_args)
+
     if training_args.mode == "from_auto": # 保持原来的模式，默认从huggingface的Auto里面导入
         torch_dtype = (
             model_args.torch_dtype if model_args.torch_dtype in ["auto", None] else getattr(torch, model_args.torch_dtype)
@@ -49,7 +81,7 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
     elif training_args.mode == "from_local_qwen3_5": # 模型从我们自己的模型文件导入，Qwen3.5模型
         from models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
         torch_dtype = (
-            model_args.torch_dtype if model_args.torch_dtype in ["auto", None] else getattr(torch, model_args.torch_dtype)
+            model_args.dtype if model_args.dtype in ["auto", None] else getattr(torch, model_args.dtype)
         )
         quantization_config = get_quantization_config(model_args)
         model_kwargs = dict(
@@ -63,6 +95,22 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
             **model_kwargs,
         )
         model.config.text_config.use_cache = False if training_args.gradient_checkpointing else True
+    elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3.5模型
+        from models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
+        torch_dtype = (
+            model_args.dtype if model_args.dtype in ["auto", None] else getattr(torch, model_args.dtype)
+        )
+        quantization_config = get_quantization_config(model_args)
+        model_kwargs = dict(
+            attn_implementation=model_args.attn_implementation,
+            torch_dtype=torch_dtype,
+            device_map=get_kbit_device_map() if quantization_config is not None else None,
+            quantization_config=quantization_config,
+        )
+        model = Qwen3VLForConditionalGeneration.from_pretrained(
+            model_args.model_name_or_path,
+            **model_kwargs,
+        )
     else:
         raise ValueError(f"Cannot import model from invalid mode: {training_args.mode}")
     return model

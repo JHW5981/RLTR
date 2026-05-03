@@ -795,6 +795,7 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
                 deepstack_feature_lists.append(deepstack_feature)
 
         merged_hidden_states = self.merger(hidden_states)
+        self.vision_mask = [None]*9
 
         return BaseModelOutputWithDeepstackFeatures(
             last_hidden_state=hidden_states,
@@ -844,6 +845,8 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
         # args for deepstack
         visual_pos_masks: torch.Tensor | None = None,
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
+        visual_mask: torch.Tensor | None = None,
+        image_token_mask: torch.Tensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple | BaseModelOutputWithPast:
         r"""
@@ -853,6 +856,8 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
             The deepstack visual embeddings. The shape is (num_layers, visual_seqlen, embed_dim).
             The feature is extracted from the different visual encoder layers, and fed to the decoder
             hidden states. It's from the paper DeepStack(https://arxiv.org/abs/2406.04334).
+        image_token_mask (`torch.BoolTensor` of shape `(batch_size, seqlen)`, *optional*):
+            True at image placeholder positions. Used with `visual_mask` so dropped image tokens are not attended to as keys.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -885,6 +890,31 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
             past_key_values=past_key_values,
             position_ids=text_position_ids,
         )
+
+        # Drop keys for randomly masked image tokens: no query may attend to those positions.
+        if (
+            visual_mask is not None
+            and image_token_mask is not None
+            and attention_mask is not None
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.dim() == 4
+        ):
+            seq_kv = attention_mask.shape[-1]
+            vm = visual_mask.to(device=attention_mask.device, dtype=torch.bool)
+            im = image_token_mask.to(device=attention_mask.device, dtype=torch.bool)
+            if vm.shape == im.shape and vm.shape[0] == attention_mask.shape[0]:
+                seq_vm = vm.shape[1]
+                if seq_vm < seq_kv:
+                    pad = seq_kv - seq_vm
+                    vm = F.pad(vm, (0, pad), value=False)
+                    im = F.pad(im, (0, pad), value=False)
+                elif seq_vm > seq_kv:
+                    vm = vm[:, :seq_kv]
+                    im = im[:, :seq_kv]
+                dropped_image_keys = im & (~vm)
+                min_val = torch.finfo(attention_mask.dtype).min
+                block_keys = dropped_image_keys[:, None, None, :].expand_as(attention_mask)
+                attention_mask = attention_mask.masked_fill(block_keys, min_val)
 
         hidden_states = inputs_embeds
 
@@ -1277,6 +1307,19 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            # 初始化vision_mask
+            def random_drop_prob_torch(mask, r):
+                keep = torch.rand_like(mask.float()) < r
+                return mask & keep
+            image_token_bool = image_mask[..., 0]
+            self.visual_mask = random_drop_prob_torch(image_token_bool, 0.5)
+            self.image_token_mask = image_token_bool
+        else:
+            # Keep dropout key masks across decode steps (no pixel_values). Clear only when not using KV cache.
+            cache_len = past_key_values.get_seq_length() if past_key_values is not None else 0
+            if cache_len == 0:
+                self.visual_mask = None
+                self.image_token_mask = None
 
         if pixel_values_videos is not None:
             video_outputs: BaseModelOutputWithDeepstackFeatures = self.get_video_features(
@@ -1333,6 +1376,8 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
             inputs_embeds=inputs_embeds,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
+            visual_mask=self.visual_mask,
+            image_token_mask=self.image_token_mask,
             **kwargs,
         )
 

@@ -164,10 +164,22 @@ class GRPOConfig(trl.GRPOConfig):
         default=None,
         metadata={"help": ("The group to store runs under.")},
     )
+    max_prompt_length: int = field(
+        default=512,
+        metadata={"help": "Maximum length of the prompt."},
+    )
+    use_liger_loss: bool = field(
+        default=False,
+        metadata={"help": "Whether to use Liger loss."},
+    )
+    # vllm_guided_decoding_regex: Optional[str] = field(
+    #     default=None,
+    #     metadata={"help": "Regex for guided decoding."},
+    # )
 
     # 新加的参数
     mode: str = field(
-        default="from_local_qwen3_5",
+        default="from_local_qwen3vl",
         metadata={"help": "The mode to use for the model. Possible values: 'from_auto', 'from_local_qwen3_5'."},
     )
 
