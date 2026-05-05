@@ -1,53 +1,93 @@
 #!/bin/bash
-#SBATCH --job-name=open_r1
+#SBATCH --job-name=rltr-grpo
 #SBATCH --ntasks-per-node=1
-#SBATCH --exclusive
-#SBATCH --gres=gpu:8
-#SBATCH --partition=hopper-prod  # Adjust this for your cluster
-#SBATCH --output=./logs/%x-%j.out
-#SBATCH --error=./logs/%x-%j.err
-#SBATCH --requeue
-#SBATCH --time=3-00:00:00
+#SBATCH --nodes=1
+# SBATCH：GRES 必须与集群 sacctmgr/scontrol 里定义的完全一致。
+# 你先前 salloc 成功用的是 gpu:nvidia_a800_80gb_pcie:1，这里按 2 卡改；若仍 PD，用 scontrol show node node5 核对 Gres= 字段。
+#SBATCH --gres=gpu:nvidia_a800_80gb_pcie:2
+#SBATCH --mem=100G
+#SBATCH --partition=A800
+#SBATCH --nodelist=node5
+#SBATCH --output=/home/jihuawei/workspace/RLTR/logs/%x-%j.out
+#SBATCH --error=/home/jihuawei/workspace/RLTR/logs/%x-%j.err
+#SBATCH --time=24:00:00
 
+# 工程根目录（提交任务前无需 cd，脚本内会 cd 到这里）
+PROJECT_ROOT="${PROJECT_ROOT:-/home/jihuawei/workspace/RLTR}"
+# 本节点 GPU 数，需与 #SBATCH --gres=...:N 里的 N 一致
+GPUS_PER_NODE="${GPUS_PER_NODE:-2}"
 
 if [[ "$*" == *"--help"* ]]; then
-  echo "Usage: sbatch slurm/train.slurm [options]"
+  echo "Usage: sbatch [Slurm options] slurm/train.slurm [options]"
+  echo ""
+  echo "方式 A（推荐，本地绝对路径 config）："
+  echo "  sbatch slurm/train.slurm --config-file /path/to/config.yaml --accelerator ddp"
+  echo "  会从 config 路径的父目录名推断 task（例如 .../grpo/config_demo.yaml -> grpo）。"
+  echo ""
+  echo "方式 B（原 OpenR1 相对路径 recipes/...）："
+  echo "  sbatch slurm/train.slurm --model DeepSeek-R1-Distill-Qwen-1.5B --task grpo --config demo --accelerator ddp"
+  echo ""
   echo "Options:"
-  echo "  --model MODEL            Model name"
-  echo "  --task TASK              Task name (e.g. sft, grpo)"
-  echo "  --config SUFFIX          Configuration suffix (e.g. demo, v00.00)"
-  echo "  --accelerator CONFIG     Accelerator configuration name (e.g. zero3)"
-  echo "  --dp N                   Data parallelism for vLLM server (default: 1)"
-  echo "  --tp N                   Tensor parallelism for vLLM server (default: 1)"
-  echo "  --args \"ARGS\"          Optional arguments to pass to the training script"
+  echo "  --config-file PATH       训练 yaml 的绝对路径或相对于 PROJECT_ROOT 的路径"
+  echo "  --model MODEL            recipes/\$MODEL/...（方式 B）"
+  echo "  --task TASK              sft | grpo（方式 B）"
+  echo "  --config SUFFIX          config_\$SUFFIX.yaml（方式 B）"
+  echo "  --accelerator NAME       recipes/accelerate_configs/\$NAME.yaml（如 ddp, zero2）"
+  echo "  --dp N                   vLLM data parallel（默认 1）"
+  echo "  --tp N                   vLLM tensor parallel（默认 1）"
+  echo "  --args \"ARGS\"          透传给训练脚本的额外参数"
   exit 0
 fi
 
-# Specific configuration optimized for the Hugging Face Compute Cluster
-module load cuda/12.4
 set -x -e
 
+# 可选：集群 module（没有就跳过）
+if type module &>/dev/null; then
+  module load cuda/12.4 2>/dev/null || true
+fi
+
 source ~/.bashrc
-source openr1/bin/activate
+if [[ -f "${HOME}/miniconda3/etc/profile.d/conda.sh" ]]; then
+  source "${HOME}/miniconda3/etc/profile.d/conda.sh"
+elif [[ -f "${HOME}/anaconda3/etc/profile.d/conda.sh" ]]; then
+  source "${HOME}/anaconda3/etc/profile.d/conda.sh"
+fi
+if command -v conda &>/dev/null; then
+  conda activate rltr 2>/dev/null || true
+fi
+if ! command -v python &>/dev/null; then
+  echo "请先在本脚本或 ~/.bashrc 中配置可用的 conda（推荐: conda activate rltr）"
+  exit 1
+fi
+
+cd "$PROJECT_ROOT"
+mkdir -p logs
+
 START_TIME=$(date +%s)
 echo "START TIME: $(date)"
+echo "PROJECT_ROOT=$PROJECT_ROOT  GPUS_PER_NODE=$GPUS_PER_NODE"
 
-# Refresh Weka on h4 cache
-echo "Refreshing Weka filesystem..."
-find -L /fsx/h4/ -type f | xargs -d '\n' -r -n512 -P64 weka fs tier fetch
+# 可选：仅当存在 HF Weka 路径时刷新（原 HuggingFace 集群逻辑）
+if [[ -d /fsx/h4 ]]; then
+  echo "Refreshing Weka filesystem..."
+  find -L /fsx/h4/ -type f 2>/dev/null | xargs -d '\n' -r -n512 -P64 weka fs tier fetch 2>/dev/null || true
+fi
 
-# Default values
 MODEL=""
 TASK=""
 CONFIG_SUFFIX=""
+CONFIG_FILE_DIRECT=""
 ACCELERATOR=""
 DP=1
 TP=1
 OPTIONAL_ARGS=""
 
-# Parse command line arguments
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --config-file)
+      CONFIG_FILE_DIRECT="$2"
+      shift 2
+      ;;
     --model)
       MODEL="$2"
       shift 2
@@ -84,92 +124,103 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Validate required arguments
-if [[ -z "$MODEL" || -z "$TASK" || -z "$CONFIG_SUFFIX" || -z "$ACCELERATOR" ]]; then
-  echo "Error: Missing required arguments"
-  echo "Run with --help for usage information"
+if [[ -n "$CONFIG_FILE_DIRECT" ]]; then
+  if [[ "$CONFIG_FILE_DIRECT" = /* ]]; then
+    CONFIG_FILE="$CONFIG_FILE_DIRECT"
+  else
+    CONFIG_FILE="$PROJECT_ROOT/$CONFIG_FILE_DIRECT"
+  fi
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    echo "Error: config not found: $CONFIG_FILE"
+    exit 1
+  fi
+  # 从 .../grpo/config_xxx.yaml 推断 task
+  TASK="$(basename "$(dirname "$CONFIG_FILE")")"
+  if [[ -z "$ACCELERATOR" ]]; then
+    echo "Error: --accelerator is required (e.g. ddp)"
+    exit 1
+  fi
+else
+  if [[ -z "$MODEL" || -z "$TASK" || -z "$CONFIG_SUFFIX" || -z "$ACCELERATOR" ]]; then
+    echo "Error: 使用方式 B 时需同时提供 --model --task --config --accelerator；或使用 --config-file"
+    echo "Run with --help for usage information"
+    exit 1
+  fi
+  CONFIG_FILE="$PROJECT_ROOT/recipes/$MODEL/$TASK/config_$CONFIG_SUFFIX.yaml"
+fi
+
+ACCELERATE_CFG="$PROJECT_ROOT/recipes/accelerate_configs/${ACCELERATOR}.yaml"
+if [[ ! -f "$ACCELERATE_CFG" ]]; then
+  echo "Error: accelerate config not found: $ACCELERATE_CFG"
   exit 1
 fi
 
+GRAD_ACC_STEPS=$(grep -E '^\s*gradient_accumulation_steps\s*:' "$CONFIG_FILE" | head -n1 | awk '{print $2}')
+if [[ -z "$GRAD_ACC_STEPS" ]]; then
+  echo "Error: could not read gradient_accumulation_steps from $CONFIG_FILE"
+  exit 1
+fi
 
-CONFIG_FILE=recipes/$MODEL/$TASK/config_$CONFIG_SUFFIX.yaml
-GRAD_ACC_STEPS=$(grep 'gradient_accumulation_steps' $CONFIG_FILE | awk '{print $2}')
-
-# Split the string into individual arguments
 IFS=' ' read -ra ARGS <<< "$OPTIONAL_ARGS"
-# Loop through the arguments and find the one with "--gradient_accumulation_steps"
 for arg in "${ARGS[@]}"; do
-    if [[ "$arg" == "--gradient_accumulation_steps="* ]]; then
-        # Extract the value after the equals sign
-        GRAD_ACC_STEPS="${arg#*=}"
-        break  # Exit the loop once we find the desired argument
-    fi
+  if [[ "$arg" == "--gradient_accumulation_steps="* ]]; then
+    GRAD_ACC_STEPS="${arg#*=}"
+    break
+  fi
 done
 
-echo "Gradient accumulation steps: $GRAD_ACC_STEPS"
+echo "CONFIG_FILE=$CONFIG_FILE"
+echo "TASK=$TASK  ACCELERATOR=$ACCELERATOR  GRAD_ACC_STEPS=$GRAD_ACC_STEPS"
 
-MODEL=$(grep 'model_name_or_path:' $CONFIG_FILE | awk '{print $2}')
-REVISION=$(grep 'model_revision:' $CONFIG_FILE | head -n 1 | awk '{print $2}')
+HUB_MODEL=$(grep -E '^\s*model_name_or_path\s*:' "$CONFIG_FILE" | head -n1 | awk '{print $2}')
+REVISION=$(grep -E '^\s*model_revision\s*:' "$CONFIG_FILE" | head -n1 | awk '{print $2}')
 
-# Distributed configuration
-NUM_NODES=$SLURM_NNODES
-GPUS_PER_NODE=8
-WORLD_SIZE=$(($NUM_NODES*$GPUS_PER_NODE))
-NODELIST=($(scontrol show hostnames $SLURM_JOB_NODELIST))
-MASTER_ADDR=${NODELIST[0]}  # First node for main process
-MASTER_PORT=6000
+NUM_NODES=${SLURM_NNODES:-1}
+WORLD_SIZE=$((NUM_NODES * GPUS_PER_NODE))
+NODELIST=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))
+MASTER_ADDR=${NODELIST[0]}
+MASTER_PORT="${MASTER_PORT:-6000}"
 TRAIN_NODES=("${NODELIST[@]}")
+
+export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
 
 USE_VLLM="false"
 if [[ -f "$CONFIG_FILE" ]] && grep -qE '^\s*use_vllm:\s*true' "$CONFIG_FILE"; then
-    USE_VLLM="true"
+  USE_VLLM="true"
 fi
-# if using vllm
 if [[ "$USE_VLLM" == "true" ]]; then
-     TRAIN_NODES=("${NODELIST[@]:0:$((NUM_NODES - 1))}")
-     VLLM_NODE=${NODELIST[-1]} # Last node
-     WORLD_SIZE=$((WORLD_SIZE - GPUS_PER_NODE))
-     NUM_NODES=$((NUM_NODES - 1))
-     srun --nodes=1 --ntasks=1 --nodelist=$VLLM_NODE trl vllm-serve --model $MODEL --revision $REVISION --tensor_parallel_size $TP --data_parallel_size $DP &
-
-     OPTIONAL_ARGS="$OPTIONAL_ARGS --vllm_server_host=$VLLM_NODE"
+  TRAIN_NODES=("${NODELIST[@]:0:$((NUM_NODES - 1))}")
+  VLLM_NODE=${NODELIST[-1]}
+  WORLD_SIZE=$((WORLD_SIZE - GPUS_PER_NODE))
+  NUM_NODES=$((NUM_NODES - 1))
+  srun --nodes=1 --ntasks=1 --nodelist="$VLLM_NODE" trl vllm-serve --model "$HUB_MODEL" --revision "$REVISION" --tensor_parallel_size "$TP" --data_parallel_size "$DP" &
+  OPTIONAL_ARGS="$OPTIONAL_ARGS --vllm_server_host=$VLLM_NODE"
 fi
 
-# force crashing on nccl issues like hanging broadcast
 export NCCL_ASYNC_ERROR_HANDLING=1
-# export NCCL_DEBUG=INFO
-# export NCCL_DEBUG_SUBSYS=COLL
-# export NCCL_SOCKET_NTHREADS=1
-# export NCCL_NSOCKS_PERTHREAD=1
-# export CUDA_LAUNCH_BLOCKING=1
 
-export CMD=" \
-    src/open_r1/$TASK.py --config $CONFIG_FILE $OPTIONAL_ARGS
-    "
+export CMD="src/open_r1/${TASK}.py --config $CONFIG_FILE $OPTIONAL_ARGS"
 
 export LAUNCHER="ACCELERATE_LOG_LEVEL=info TRANSFORMERS_VERBOSITY=info accelerate launch \
-    --config_file recipes/accelerate_configs/$ACCELERATOR.yaml  \
+    --config_file $ACCELERATE_CFG \
     --gradient_accumulation_steps $GRAD_ACC_STEPS \
     --num_machines $NUM_NODES \
     --num_processes $WORLD_SIZE \
     --main_process_ip $MASTER_ADDR \
     --main_process_port $MASTER_PORT \
-    --machine_rank $SLURM_PROCID \
+    --machine_rank ${SLURM_PROCID:-0} \
     --rdzv_backend=c10d \
     --max_restarts 1 \
     --tee 3 \
     "
-# srun error handling:
-# --wait=60: wait 60 sec after the first task terminates before terminating all remaining tasks
-# --kill-on-bad-exit=1: terminate a step if any task exits with a non-zero exit code
-NODELIST=$(IFS=,; echo "${TRAIN_NODES[*]}")
 
+NODELIST_CSV=$(IFS=,; echo "${TRAIN_NODES[*]}")
 SRUN_ARGS=" \
     --wait=60 \
     --kill-on-bad-exit=1 \
     --nodes=$NUM_NODES \
     --ntasks=$NUM_NODES \
-    --nodelist=$NODELIST
+    --nodelist=$NODELIST_CSV \
     "
 srun $SRUN_ARGS bash -c "$LAUNCHER $CMD" 2>&1
 

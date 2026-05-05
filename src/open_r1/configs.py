@@ -120,6 +120,21 @@ class ScriptArguments(trl.ScriptArguments):
                     )
 
 
+@dataclass
+class RLTRModelConfig(trl.ModelConfig):
+    """TRL ModelConfig with RLTR/Qwen3-VL–specific knobs (YAML / CLI)."""
+
+    vision_token_keep_ratio: float = field(
+        default=0.4,
+        metadata={
+            "help": (
+                "Vision token keep ratio when using Qwen3-VL pruning; applied to "
+                "`model.model.keep_ratio` after `from_pretrained` if the inner model exposes it."
+            )
+        },
+    )
+
+
 # TODO: add the shared options with a mixin to reduce code duplication
 @dataclass
 class GRPOConfig(trl.GRPOConfig):
@@ -181,6 +196,10 @@ class GRPOConfig(trl.GRPOConfig):
     mode: str = field(
         default="from_local_qwen3vl",
         metadata={"help": "The mode to use for the model. Possible values: 'from_auto', 'from_local_qwen3_5'."},
+    )
+    use_pruning_adaptor_grpo: bool = field(
+        default=True,
+        metadata={"help": "Whether to use the pruning adaptor for GRPO."},
     )
 
 

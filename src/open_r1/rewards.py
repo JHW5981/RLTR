@@ -19,8 +19,9 @@ import asyncio
 import json
 import math
 import re
+from difflib import SequenceMatcher
 from functools import partial, update_wrapper
-from typing import Callable, Dict, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
 
 from latex2sympy2_extended import NormalizationConfig
 from math_verify import LatexExtractionConfig, parse, verify
@@ -35,6 +36,104 @@ from .utils.competitive_programming import (
 from .utils.competitive_programming import patch_code as cf_patch_code
 from .utils.competitive_programming import score_submission as cf_score_submission
 from .utils.competitive_programming import score_subtask
+
+
+def rltr_match_reward(
+    solutions: Sequence[Union[str, Sequence[str]]],
+    completions: List[str],
+    **kwargs,
+) -> List[Optional[float]]:
+    """
+    RefCOCO / referring-expression style reward.
+
+    ``solutions[i]`` may be several acceptable human phrases (synonyms across annotators);
+    reward is the best similarity between the model completion and any gold phrase.
+
+    Completions may optionally wrap the answer in ``<answer>...</answer>``; if present,
+    only that span is graded (same convention as ``format_reward``).
+
+    Similarity mixes exact match after normalization with token‑F1 and character
+    SequenceMatcher ratio, so spelling variants still get partial credit unless you
+    only want exact hits (clamp output yourself in config if needed).
+
+    Args:
+        solutions: Per-example gold. Each entry is ``str`` or ``list[str]``.
+        completions: Decoded assistant strings aligned with ``solutions``.
+    """
+
+    rewards: List[Optional[float]] = []
+
+    def _normalize(s: str) -> str:
+        s = (s or "").lower().strip()
+        s = re.sub(r"\s+", " ", s)
+        return s
+
+    def _token_f1(p: str, g: str) -> float:
+        pt = set(p.split())
+        gt = set(g.split())
+        if not pt and not gt:
+            return 1.0
+        if not pt or not gt:
+            return 0.0
+        inter = len(pt & gt)
+        if inter == 0:
+            return 0.0
+        prec = inter / len(pt)
+        rec = inter / len(gt)
+        return 2.0 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
+
+    def _extract_answer_span(text: str) -> str:
+        m = re.search(r"<answer>\s*(.*?)\s*</answer>", text, re.DOTALL | re.IGNORECASE)
+        if m:
+            return m.group(1).strip()
+        return text.strip()
+
+    def _as_gold_list(sol: Union[str, Sequence[str], Any]) -> list[str]:
+        if sol is None:
+            return []
+        if isinstance(sol, str):
+            return [sol] if sol else []
+        if isinstance(sol, (list, tuple)):
+            out: list[str] = []
+            for x in sol:
+                if isinstance(x, str) and x:
+                    out.append(x)
+                elif x is not None and not isinstance(x, (list, tuple, dict)):
+                    xs = str(x).strip()
+                    if xs:
+                        out.append(xs)
+            return out
+        xs = str(sol).strip()
+        return [xs] if xs else []
+
+    def _similarity(pred: str, gold: str) -> float:
+        """Return similarity in ``[0, 1]`` for one hypothesis vs one gold string."""
+        p, g = _normalize(pred), _normalize(gold)
+        if not p or not g:
+            return 0.0 if (p or g) else 1.0
+        if p == g:
+            return 1.0
+        char_ratio = SequenceMatcher(None, p, g).ratio()
+        return max(_token_f1(p, g), char_ratio)
+
+    for idx, completion in enumerate(completions):
+        if idx >= len(solutions):
+            rewards.append(None)
+            continue
+
+        golds = _as_gold_list(solutions[idx])
+        if not golds:
+            rewards.append(None)
+            continue
+
+        pred_raw = _extract_answer_span(completion)
+        pred_n = _normalize(pred_raw)
+
+        best = max(_similarity(pred_raw, gold) for gold in golds)
+        # Empty model span after extraction → no match
+        rewards.append(best if pred_n else 0.0)
+
+    return rewards
 
 
 def accuracy_reward(completions: list[list[dict[str, str]]], solution: list[str], **kwargs) -> list[Optional[float]]:
@@ -642,6 +741,7 @@ def get_soft_overlong_punishment(max_completion_len, soft_punish_cache):
 
 def get_reward_funcs(script_args) -> list[Callable]:
     REWARD_FUNCS_REGISTRY = {
+        "rltr_match": rltr_match_reward,
         "accuracy": accuracy_reward,
         "format": format_reward,
         "reasoning_steps": reasoning_steps_reward,

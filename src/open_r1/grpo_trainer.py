@@ -683,6 +683,23 @@ class GRPOTrainer(Trainer):
         # Add tags to the model
         self.model.add_model_tags(self._tag_names)
 
+        cfg_prune = getattr(self.args, "use_pruning_adaptor_grpo", None)
+        um0 = self.accelerator.unwrap_model(self.model)
+        core0 = getattr(um0, "model", None)
+        has_pruning = core0 is not None and getattr(core0, "pruning_adaptor", None) is not None
+        if cfg_prune is True and not has_pruning:
+            raise ValueError("use_pruning_adaptor_grpo=True 但当前模型没有 pruning_adaptor。")
+        self.pruning_grpo_active = bool(has_pruning if cfg_prune is None else cfg_prune)
+        self._pruning_retain_backward_graph = False
+        if self.pruning_grpo_active:
+            if self.use_vllm:
+                raise NotImplementedError("剪枝 GRPO 当前仅支持 transformers generate，请将 use_vllm 设为 False。")
+            if self.use_liger_loss:
+                warnings.warn("剪枝 GRPO 不支持 liger fused loss，已改用 mask log-prob 损失。")
+                self.use_liger_loss = False
+            for pn, pv in um0.named_parameters():
+                pv.requires_grad = "pruning_adaptor" in pn
+
         if self.ref_model is not None:
             if self.is_deepspeed_enabled:
                 self.ref_model = prepare_deepspeed(self.ref_model, self.accelerator)
@@ -710,7 +727,7 @@ class GRPOTrainer(Trainer):
         # In GRPOTrainer, we preprocess data, so using the model's signature columns doesn't work.
         # Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
-            self._signature_columns = ["prompt"]
+            self._signature_columns = ["prompts", "answer", "segmentation", "bbox"]
 
     # This method overrides `Trainer.get_train_dataloader` to support our custom batching strategy.
     # Instead of returning a standard per-step batch (i.e., `per_device_batch_size), our dataloader loads an
@@ -969,65 +986,137 @@ class GRPOTrainer(Trainer):
                 generation_batch = self._generate_and_score_completions(generation_batch)
                 generation_batch = shuffle_tensor_dict(generation_batch)
                 self._buffered_inputs = split_tensor_dict(generation_batch, self.args.steps_per_generation)
-            inputs = self._buffered_inputs[self._step % self.args.steps_per_generation]
+            slice_idx = self._step % self.args.steps_per_generation
+            inputs = self._buffered_inputs[slice_idx]
+            # 剪枝 adaptor 的 mask_log_probs 来自同一前向：`split_tensor_dict` 的切片共用一张 autograd 图。
+            # 除本周期最后一次 backward 外需 retain_graph，否则会报第二次 backward。
+            if getattr(self, "pruning_grpo_active", False):
+                self._pruning_retain_backward_graph = slice_idx != self.args.steps_per_generation - 1
             self._step += 1
         else:
+            self._pruning_retain_backward_graph = False
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
             # local generation batch == local eval batch
             inputs = self._generate_and_score_completions(generation_batch)
         return inputs
 
     @profiling_decorator
-    def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
+    def _calculate_rewards(self, inputs, completions_text: list[str], completion_ids_list: list[list[int]]):
+        """按 TRL/HF GRPO 习惯收集 reward；自定义标量函数会收到数据中除 prompts 外的列。"""
         device = self.accelerator.device
-        rewards_per_func = torch.zeros(len(prompts), len(self.reward_funcs), device=device)
-
-        # Repeat all input columns (but "prompt", "completion", and "completion_ids") to match the num of generations
-        reward_kwargs = {
-            'completions': completions,
-            'solution': solution,
-        }
+        solutions = [x["answer"] for x in inputs]
+        rewards_per_func = torch.zeros(len(solutions), len(self.reward_funcs), device=device)
 
         for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names)
         ):
             with profiling_context(self, reward_func_name):
                 if isinstance(reward_func, nn.Module):  # Module (no PretrainedModel) for compat with compiled models
-                    if is_conversational(inputs[0]):
-                        messages = [{"messages": p + c} for p, c in zip(prompts, completions)]
-                        texts = [apply_chat_template(x, reward_processing_class)["text"] for x in messages]
-                    else:
-                        texts = [p + c for p, c in zip(prompts, completions)]
-                    reward_inputs = reward_processing_class(
-                        text=texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False
-                    )
-                    reward_inputs = super()._prepare_inputs(reward_inputs)
-                    with torch.inference_mode():
-                        rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
+                    pass
+                    # if is_conversational(inputs[0]):
+                    #     messages_for_rm = [
+                    #         {"messages": p + [{"role": "assistant", "content": ct}]}
+                    #         for p, ct in zip(prompts, completions_text)
+                    #     ]
+                    #     texts = [
+                    #         apply_chat_template(x, reward_processing_class)["text"] for x in messages_for_rm
+                    #     ]
+                    # else:
+                    #     texts = [str(p) + ct for p, ct in zip(prompts, completions_text)]
+                    # reward_inputs = reward_processing_class(
+                    #     text=texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False
+                    # )
+                    # reward_inputs = super()._prepare_inputs(reward_inputs)
+                    # with torch.inference_mode():
+                    #     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]
                 else:
                     output_reward_func = reward_func(
-                        prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
+                        solutions=solutions,
+                        completions=completions_text,
                     )
-                    # Convert None values to NaN
                     output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
 
                     rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
 
-        # If all reward functions return None for a given row, issue a detailed warning
         if torch.isnan(rewards_per_func).all(dim=1).any():
             nan_row_idx = torch.isnan(rewards_per_func).all(dim=1).nonzero(as_tuple=True)[0][0]
-            row_reward_kwargs = {key: value[nan_row_idx] for key, value in reward_kwargs.items()}
+            prompts = [x.get("prompts") for x in inputs]
+            extra_kw = {k: [row.get(k) for row in inputs] for k in inputs[0].keys() if k != "prompts"}
+            row_reward_kwargs = {key: val[nan_row_idx] for key, val in extra_kw.items()}
             row_reward_kwargs["prompt"] = prompts[nan_row_idx]
-            row_reward_kwargs["completion"] = completions[nan_row_idx]
+            row_reward_kwargs["completion"] = completions_text[nan_row_idx]
             warnings.warn(
                 f"All reward functions returned None for the following kwargs: {row_reward_kwargs}. "
                 "Please ensure that at least one reward function returns a valid reward."
             )
 
-        # Gather the reward per function: this part is crucial, because the rewards are normalized per group and the
-        # completions may be distributed across processes
         rewards_per_func = gather(rewards_per_func)
         return rewards_per_func
+
+    # @profiling_decorator
+    # def _calculate_rewards(self, inputs, completions_text: list[str], completion_ids_list: list[list[int]]):
+    #     """按 TRL/HF GRPO 习惯收集 reward；自定义标量函数会收到数据中除 prompts 外的列。"""
+    #     device = self.accelerator.device
+    #     prompts = [x["prompts"] for x in inputs]
+
+    #     rewards_per_func = torch.zeros(len(prompts), len(self.reward_funcs), device=device)
+
+    #     extra_kw: dict[str, list[Any]] = {}
+    #     omit = {"prompts"}
+    #     sample0 = inputs[0]
+    #     for key in sample0.keys():
+    #         if key in omit:
+    #             continue
+    #         extra_kw[key] = [row.get(key) for row in inputs]
+    #     if "solution" not in extra_kw and "answer" in extra_kw:
+    #         extra_kw["solution"] = extra_kw["answer"]
+
+    #     for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
+    #         zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names)
+    #     ):
+    #         with profiling_context(self, reward_func_name):
+    #             if isinstance(reward_func, nn.Module):  # Module (no PretrainedModel) for compat with compiled models
+    #                 pass
+    #                 # if is_conversational(inputs[0]):
+    #                 #     messages_for_rm = [
+    #                 #         {"messages": p + [{"role": "assistant", "content": ct}]}
+    #                 #         for p, ct in zip(prompts, completions_text)
+    #                 #     ]
+    #                 #     texts = [
+    #                 #         apply_chat_template(x, reward_processing_class)["text"] for x in messages_for_rm
+    #                 #     ]
+    #                 # else:
+    #                 #     texts = [str(p) + ct for p, ct in zip(prompts, completions_text)]
+    #                 # reward_inputs = reward_processing_class(
+    #                 #     text=texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False
+    #                 # )
+    #                 # reward_inputs = super()._prepare_inputs(reward_inputs)
+    #                 # with torch.inference_mode():
+    #                 #     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]
+    #             else:
+    #                 completions_struct = [[{"content": ct}] for ct in completions_text]
+    #                 output_reward_func = reward_func(
+    #                     prompts=prompts,
+    #                     completions=completions_struct,
+    #                     completion_ids=completion_ids_list,
+    #                     **extra_kw,
+    #                 )
+    #                 output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
+
+    #                 rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+
+    #     if torch.isnan(rewards_per_func).all(dim=1).any():
+    #         nan_row_idx = torch.isnan(rewards_per_func).all(dim=1).nonzero(as_tuple=True)[0][0]
+    #         row_reward_kwargs = {key: val[nan_row_idx] for key, val in extra_kw.items()}
+    #         row_reward_kwargs["prompt"] = prompts[nan_row_idx]
+    #         row_reward_kwargs["completion"] = completions_text[nan_row_idx]
+    #         warnings.warn(
+    #             f"All reward functions returned None for the following kwargs: {row_reward_kwargs}. "
+    #             "Please ensure that at least one reward function returns a valid reward."
+    #         )
+
+    #     rewards_per_func = gather(rewards_per_func)
+    #     return rewards_per_func
 
     @staticmethod
     def _to_pil_image_for_vllm(image_obj: Any) -> Any:
@@ -1077,9 +1166,204 @@ class GRPOTrainer(Trainer):
                     continue
                 part["image"] = self._to_pil_image_for_vllm(part["image"])
 
+    def _generate_and_score_completions_pruning_adaptor(
+        self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
+    ) -> dict[str, Union[torch.Tensor, Any]]:
+        """剪枝 adaptor GRPO：每个样本算一次 adaptor_delta，对 G 组生成各采样一次 mask+log_prob，再一次性 generate，损失为 -mean(A.detach() * log_prob)。"""
+        device = self.accelerator.device
+        mode = "train" if self.model.training else "eval"
+
+        for sample in inputs:
+            self._deserialize_messages_content_images_to_pil(sample["prompts"])
+
+        messages = [x["prompts"] for x in inputs]
+        for conv in messages:
+            for msg in conv:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("text") is None:
+                            part.pop("text", None)
+                        if part.get("image") is None:
+                            part.pop("image", None)
+
+        inputs_features = self.processing_class.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            padding=True,
+            padding_side="left",
+            return_tensors="pt",
+        )
+        inputs_features = super()._prepare_inputs(inputs_features)
+        input_ids = inputs_features["input_ids"]
+        attention_mask = inputs_features["attention_mask"]
+        mm_token_type_ids = inputs_features["mm_token_type_ids"]
+        pixel_values = inputs_features["pixel_values"]
+        image_grid_thw = inputs_features["image_grid_thw"]
+
+        if pixel_values is None:
+            raise ValueError("剪枝 GRPO 需要 pixel_values（图像输入），请检查 processor / 模板。")
+
+        if self.max_prompt_length is not None:
+            input_ids = input_ids[:, -self.max_prompt_length :]
+            attention_mask = attention_mask[:, -self.max_prompt_length :]
+
+        g = self.num_generations
+        b = input_ids.size(0)
+        if b % g != 0:
+            raise ValueError(f"本地 batch 大小 {b} 必须能被 num_generations={g} 整除。")
+        b_uniq = b // g
+
+        root = self.accelerator.unwrap_model(self.model)
+        vl_core = root.model
+        adaptor_delta_full, num_vis_full, imb_full = vl_core.compute_pruning_adaptor_delta(
+            input_ids, pixel_values, image_grid_thw
+        )
+        delta_splits = torch.split(adaptor_delta_full, num_vis_full)
+        adaptor_delta_u = torch.cat([delta_splits[j] for j in range(0, b, g)])
+        num_vis_u = [num_vis_full[j] for j in range(0, b, g)]
+        visionzip_logits = torch.zeros_like(adaptor_delta_u)
+
+        visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
+        mask_log_probs = torch.zeros(b, device=device, dtype=adaptor_delta_u.dtype)
+        for gi in range(g):
+            flat_mask, log_p = vl_core.pruning_adaptor.compute_mask(
+                adaptor_delta_u,
+                visionzip_logits,
+                vl_core.keep_ratio,
+                num_vis_u,
+                training=self.model.training,
+            )
+            per_sample_masks = torch.split(flat_mask, num_vis_u)
+            for j in range(b_uniq):
+                row = j * g + gi
+                vis_idx = imb_full[row]
+                visual_mask_rows[row, vis_idx] = per_sample_masks[j]
+                mask_log_probs[row] = log_p[j]
+
+        vl_core._pruning_masks_from_trainer = True
+        vl_core.visual_mask = visual_mask_rows
+        root_was_training = root.training
+        root.eval()
+        try:
+            with unwrap_model_for_generation(
+                self.model_wrapped, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
+            ) as unwrapped_model:
+                with (
+                    FSDP.summon_full_params(self.model_wrapped, recurse=False)
+                    if self.is_fsdp_enabled
+                    else nullcontext()
+                ):
+                    prompt_completion_ids = unwrapped_model.generate(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        pixel_values=pixel_values,
+                        image_grid_thw=image_grid_thw,
+                        generation_config=self.generation_config,
+                    )
+        finally:
+            root.train(root_was_training)
+            vl_core._pruning_masks_from_trainer = False
+            vl_core.visual_mask = None
+
+        prompt_length = input_ids.size(1)
+        prompt_ids = prompt_completion_ids[:, :prompt_length]
+        completion_ids = prompt_completion_ids[:, prompt_length:]
+        prompt_attention_mask = attention_mask
+
+        is_eos = completion_ids == self.processing_class.tokenizer.eos_token_id
+        eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
+        eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
+        sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
+        completion_mask = (sequence_indices <= eos_idx.unsqueeze(1)).int()
+
+        completion_ids_list = [
+            [tid.item() for tid, m in zip(row, mask_row) if m] for row, mask_row in zip(completion_ids, completion_mask)
+        ]
+        completion_lengths = completion_mask.sum(1)
+
+        if self.mask_truncated_completions:
+            truncated_completions = ~is_eos.any(dim=1)
+            completion_mask = completion_mask * (~truncated_completions).unsqueeze(1).int()
+
+        attention_mask = torch.cat([prompt_attention_mask, completion_mask], dim=1)
+
+        completions_text = self.processing_class.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+        rewards_per_func = self._calculate_rewards(inputs, completions_text, completion_ids_list)
+        rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
+
+        mean_grouped_rewards = rewards.view(-1, self.num_generations).mean(dim=1)
+        std_grouped_rewards = rewards.view(-1, self.num_generations).std(dim=1)
+        is_std_zero = torch.isclose(std_grouped_rewards, torch.zeros_like(std_grouped_rewards))
+
+        mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
+        std_grouped_rewards = std_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
+        advantages = rewards - mean_grouped_rewards
+        if self.scale_rewards:
+            advantages = advantages / (std_grouped_rewards + 1e-4)
+
+        process_slice = slice(
+            self.accelerator.process_index * len(messages),
+            (self.accelerator.process_index + 1) * len(messages),
+        )
+        all_process_advantages = advantages.clone()
+        advantages = advantages[process_slice]
+
+        if mode == "train":
+            self.state.num_input_tokens_seen += self.accelerator.gather(attention_mask.sum()).sum().item()
+        self._metrics[mode]["num_tokens"] = [self.state.num_input_tokens_seen]
+
+        agg_completion_lengths = self.accelerator.gather(completion_lengths)
+        self._metrics[mode]["completions/mean_length"].append(agg_completion_lengths.float().mean().item())
+        self._metrics[mode]["completions/min_length"].append(agg_completion_lengths.float().min().item())
+        self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
+
+        agg_terminated_with_eos = self.accelerator.gather(is_eos.any(dim=1))
+        term_completion_lengths = agg_completion_lengths[agg_terminated_with_eos]
+        clipped_completions_ratio = 1 - len(term_completion_lengths) / len(agg_completion_lengths)
+        self._metrics[mode]["completions/clipped_ratio"].append(clipped_completions_ratio)
+        if len(term_completion_lengths) == 0:
+            term_completion_lengths = torch.zeros(1, device=device)
+        self._metrics[mode]["completions/mean_terminated_length"].append(term_completion_lengths.float().mean().item())
+        self._metrics[mode]["completions/min_terminated_length"].append(term_completion_lengths.float().min().item())
+        self._metrics[mode]["completions/max_terminated_length"].append(term_completion_lengths.float().max().item())
+
+        for i, reward_func_name in enumerate(self.reward_func_names):
+            mean_rewards = torch.nanmean(rewards_per_func[:, i]).item()
+            self._metrics[mode][f"rewards/{reward_func_name}/mean"].append(mean_rewards)
+            std_rewards = nanstd(rewards_per_func[:, i]).item()
+            self._metrics[mode][f"rewards/{reward_func_name}/std"].append(std_rewards)
+        self._metrics[mode]["reward"].append(mean_grouped_rewards.mean().item())
+        self._metrics[mode]["reward_std"].append(std_grouped_rewards.mean().item())
+        self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
+
+        prompts_text = self.processing_class.tokenizer.batch_decode(prompt_ids, skip_special_tokens=True)
+        self._textual_logs["prompt"].extend(gather_object(prompts_text))
+        self._textual_logs["completion"].extend(gather_object(completions_text))
+        for i, name in enumerate(self.reward_func_names):
+            self._textual_logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
+        self._textual_logs["advantages"].extend(all_process_advantages.tolist())
+
+        return {
+            "prompt_ids": prompt_ids,
+            "prompt_mask": prompt_attention_mask,
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "advantages": advantages,
+            "mask_log_probs": mask_log_probs,
+            "old_per_token_logps": None,
+            "ref_per_token_logps": None,
+        }
+
     def _generate_and_score_completions(
         self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
     ) -> dict[str, Union[torch.Tensor, Any]]:
+        if getattr(self, "pruning_grpo_active", False):
+            return self._generate_and_score_completions_pruning_adaptor(inputs)
         device = self.accelerator.device
         mode = "train" if self.model.training else "eval"
 
@@ -1118,6 +1402,9 @@ class GRPOTrainer(Trainer):
         if self.max_prompt_length is not None:
             input_ids = input_ids[:, -self.max_prompt_length :]
             attention_mask = attention_mask[:, -self.max_prompt_length :]
+
+        prompt_attention_mask = attention_mask
+        prompt_length = input_ids.size(1)
 
         # Generate completions using either vLLM or regular generation
         if self.use_vllm:
@@ -1243,15 +1530,15 @@ class GRPOTrainer(Trainer):
                 ):
                     prompt_completion_ids = unwrapped_model.generate(
                         input_ids=input_ids,
-                        attention_mask=attention_mask,
+                        attention_mask=prompt_attention_mask,
                         pixel_values=pixel_values,
                         image_grid_thw=image_grid_thw,
-                        generation_config=self.generation_config
+                        mm_token_type_ids=mm_token_type_ids,
+                        generation_config=self.generation_config,
                     )
 
             # Compute prompt length and extract completion ids
-            prompt_length = input_ids.size(1)
-            input_ids = prompt_completion_ids[:, :prompt_length]
+            prompt_ids = prompt_completion_ids[:, :prompt_length]
             completion_ids = prompt_completion_ids[:, prompt_length:]
 
         # Mask everything after the first EOS token
@@ -1276,7 +1563,7 @@ class GRPOTrainer(Trainer):
             completion_mask = completion_mask * (~truncated_completions).unsqueeze(1).int()
 
         # Concatenate prompt_mask with completion_mask for logit computation
-        attention_mask = torch.cat([attention_mask, completion_mask], dim=1)  # (B, P+C)
+        attention_mask = torch.cat([prompt_attention_mask, completion_mask], dim=1)  # (B, P+C)
 
         logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
         batch_size = self.args.per_device_train_batch_size if mode == "train" else self.args.per_device_eval_batch_size
@@ -1308,20 +1595,7 @@ class GRPOTrainer(Trainer):
 
         # Decode the generated completions
         completions_text = self.processing_class.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
-        solutions = []
-        for i in inputs:
-            answer = i['answer']
-            segmentation = i['segmentation']
-            bbox = i['bbox']
-            solutions.append({
-                'answer': answer,
-                'segmentation': segmentation,
-                'bbox': bbox,
-            })
-        # Calculate rewards for each reward function. rewards_per_func aggregates rewards across all processes. This is
-        # important because rewards will be normalized per group, and completions are distributed. We will later slice
-        # rewards_per_func to extract each process's subset.
-        rewards_per_func = self._calculate_rewards(completions_text, solutions)
+        rewards_per_func = self._calculate_rewards(inputs, completions_text, completion_ids_list)
 
         # Apply weights to each reward function's output and sum
         rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
@@ -1340,8 +1614,8 @@ class GRPOTrainer(Trainer):
 
         # Slice to keep only the local part of the data
         process_slice = slice(
-            self.accelerator.process_index * len(prompts),
-            (self.accelerator.process_index + 1) * len(prompts),
+            self.accelerator.process_index * len(messages),
+            (self.accelerator.process_index + 1) * len(messages),
         )
         all_process_advantages = advantages.clone()  # keep the aggregated advantages for logging
         advantages = advantages[process_slice]
@@ -1379,6 +1653,7 @@ class GRPOTrainer(Trainer):
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
 
         # Log prompt and completion texts
+        prompts_text = self.processing_class.tokenizer.batch_decode(prompt_ids, skip_special_tokens=True)
         self._textual_logs["prompt"].extend(gather_object(prompts_text))
         self._textual_logs["completion"].extend(gather_object(completions_text))
         for i, name in enumerate(self.reward_func_names):
@@ -1387,7 +1662,7 @@ class GRPOTrainer(Trainer):
 
         return {
             "prompt_ids": prompt_ids,
-            "prompt_mask": prompt_mask,
+            "prompt_mask": prompt_attention_mask,
             "completion_ids": completion_ids,
             "completion_mask": completion_mask,
             "advantages": advantages,
@@ -1428,10 +1703,37 @@ class GRPOTrainer(Trainer):
         self._metrics[mode]["clip_ratio"].append(self.accelerator.gather(clip_ratio).mean().item())
         return loss
 
+    def training_step(
+        self,
+        model: nn.Module,
+        inputs: dict[str, Union[torch.Tensor, Any]],
+        num_items_in_batch: Optional[torch.Tensor | int] = None,
+    ) -> torch.Tensor:
+        """与 `Trainer.training_step` 相同，仅在剪枝 GRPO 时给 `backward` 注入 `retain_graph`。"""
+        if not getattr(self, "pruning_grpo_active", False):
+            return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
+
+        accel = self.accelerator
+        orig_backward = accel.backward
+
+        def _backward_with_pruning_retain(loss, *args, **kwargs):
+            kwargs.setdefault("retain_graph", getattr(self, "_pruning_retain_backward_graph", False))
+            return orig_backward(loss, *args, **kwargs)
+
+        accel.backward = _backward_with_pruning_retain  # type: ignore[method-assign]
+        try:
+            return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
+        finally:
+            accel.backward = orig_backward  # type: ignore[method-assign]
+
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
             raise ValueError("The GRPOTrainer does not support returning outputs")
+        if getattr(self, "pruning_grpo_active", False):
+            advantages = inputs["advantages"]
+            logp = inputs["mask_log_probs"]
+            return -(advantages.detach() * logp).mean()
         if self.use_liger_loss:
             # Compute the loss using the liger grpo loss
             unwrapped_model = self.accelerator.unwrap_model(model)
@@ -1565,7 +1867,7 @@ class GRPOTrainer(Trainer):
             model_name = Path(self.args.output_dir).name
         else:
             model_name = self.args.hub_model_id.split("/")[-1]
-        self.create_model_card(model_name=model_name)
+        # self.create_model_card(model_name=model_name)
         super()._save_checkpoint(model, trial)
 
     def create_model_card(
@@ -1629,6 +1931,7 @@ class GRPOTrainer(Trainer):
             trainer_citation=citation,
             paper_title="DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models",
             paper_id="2402.03300",
+            trackio_url=None,
         )
 
         model_card.save(os.path.join(self.args.output_dir, "README.md"))

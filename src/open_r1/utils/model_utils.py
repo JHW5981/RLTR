@@ -10,6 +10,16 @@ from ..configs import GRPOConfig, SFTConfig
 logger = logging.getLogger(__name__)
 
 
+def _maybe_set_vision_token_keep_ratio(model: object, model_args: ModelConfig) -> None:
+    """Override `keep_ratio` on the inner multimodal backbone when configuring from YAML."""
+    kr = getattr(model_args, "vision_token_keep_ratio", None)
+    if kr is None:
+        return
+    inner = getattr(model, "model", None)
+    if inner is not None and hasattr(inner, "keep_ratio"):
+        inner.keep_ratio = float(kr)
+
+
 def _adjust_liger_config_for_local_qwen3vl(training_args: SFTConfig | GRPOConfig) -> None:
     """
     Liger's Qwen3-VL patch does strict isinstance checks against transformers classes.
@@ -113,4 +123,5 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
         )
     else:
         raise ValueError(f"Cannot import model from invalid mode: {training_args.mode}")
+    _maybe_set_vision_token_keep_ratio(model, model_args)
     return model

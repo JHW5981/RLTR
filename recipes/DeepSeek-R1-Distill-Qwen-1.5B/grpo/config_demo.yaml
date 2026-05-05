@@ -4,6 +4,8 @@ model_revision: main
 dtype: bfloat16
 # attn_implementation: flash_attention_2
 attn_implementation: eager
+# Qwen3-VL 视觉 token 剪枝保留比例（载入后写入 `model.model.keep_ratio`）
+vision_token_keep_ratio: 0.2
 
 # Data training arguments
 # We edit the DeepSeek chat template to ensure (a) the reasoning block within <think> and </think> is included in the completion and (b) the <think> tag is not part of the prefill so that the format reward works
@@ -11,7 +13,7 @@ chat_template: "{%- if tools %}\n    {{- '<|im_start|>system\\n' }}\n    {%- if 
 dataset_name: /home/jihuawei/data/lmms-lab/RefCOCO
 dataset_prompt_column: question
 system_prompt: ""
-dataset_train_split: 'val'
+dataset_train_split: 'train'
 dataset_test_split: 'testA'
 
 # GRPO trainer config
@@ -33,15 +35,15 @@ logging_strategy: steps
 lr_scheduler_type: cosine_with_min_lr
 lr_scheduler_kwargs:
   min_lr_rate: 0.1
-max_prompt_length: 512
-max_completion_length: 2048
+max_prompt_length: 1024
+max_completion_length: 64
 max_steps: -1
-num_generations: 5
+num_generations: 14
 num_train_epochs: 1
 output_dir: /home/jihuawei/workspace/RLTR/data/DeepSeek-R1-Distill-Qwen-1.5B-GRPO
 # overwrite_output_dir: true
-per_device_eval_batch_size: 5
-per_device_train_batch_size: 5
+per_device_eval_batch_size: 56
+per_device_train_batch_size: 56
 vllm_gpu_memory_utilization: 0.7
 push_to_hub: false
 report_to:
@@ -50,12 +52,8 @@ wandb_entity: jhw15763365981
 wandb_project: open-r1
 wandb_run_group: Qwen3VL-2B-GRPO-1
 reward_funcs:
-- accuracy
-- format
-- tag_count
+- rltr_match
 reward_weights:
-- 1.0
-- 1.0
 - 1.0
 save_strategy: "epoch"
 save_total_limit: 1

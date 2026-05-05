@@ -8,17 +8,19 @@ from PIL import ImageDraw
 from PIL.Image import Image
 
 import datasets
+from datasets import concatenate_datasets
+
 import transformers
 from transformers import set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
-from open_r1.configs import GRPOConfig, GRPOScriptArguments
+from open_r1.configs import GRPOConfig, GRPOScriptArguments, RLTRModelConfig
 from open_r1.rewards import get_reward_funcs
 from open_r1.utils import get_dataset, get_model, get_tokenizer
 from open_r1.utils.callbacks import get_callbacks
 from open_r1.utils.wandb_logging import init_wandb_training
 from open_r1.grpo_trainer import GRPOTrainer
-from trl import ModelConfig, TrlParser, get_peft_config
+from trl import TrlParser, get_peft_config
 
 from qwen_vl_utils import smart_resize
 
@@ -65,11 +67,8 @@ def main(script_args, training_args, model_args):
 
     # Load the dataset
     dataset = get_dataset(script_args)
-    dataset['val'] = dataset['val'].select(range(50))
-    dataset['test'] = dataset['test'].select(range(50))
-    dataset['testA'] = dataset['testA'].select(range(50))
-    dataset['testB'] = dataset['testB'].select(range(50))
-
+    # train是val+test+testA+testB
+    dataset['train'] = concatenate_datasets([dataset['val'], dataset['test'], dataset['testA'], dataset['testB']])
 
     ################
     # Load tokenizer
@@ -233,7 +232,7 @@ def main(script_args, training_args, model_args):
                 "role": "user",
                 "content": [
                     *placeholders,
-                    {"type": "text", "text": example[prompt_column]},
+                    {"type": "text", "text": example[prompt_column] + " Answer in a short brief word or phrase."},
                 ],
             },
         ]
@@ -287,7 +286,7 @@ def main(script_args, training_args, model_args):
     logger.info("*** Save model ***")
     # Align the model's generation config with the tokenizer's eos token
     # to avoid unbounded generation in the transformers `pipeline()` function
-    trainer.model.generation_config.eos_token_id = tokenizer.eos_token_id
+    trainer.model.generation_config.eos_token_id = tokenizer.tokenizer.eos_token_id
     trainer.save_model(training_args.output_dir)
     logger.info(f"Model saved to {training_args.output_dir}")
 
@@ -321,6 +320,6 @@ def main(script_args, training_args, model_args):
 
 
 if __name__ == "__main__":
-    parser = TrlParser((GRPOScriptArguments, GRPOConfig, ModelConfig))
+    parser = TrlParser((GRPOScriptArguments, GRPOConfig, RLTRModelConfig))
     script_args, training_args, model_args = parser.parse_args_and_config(fail_with_unknown_args=True)
     main(script_args, training_args, model_args)

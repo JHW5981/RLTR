@@ -933,13 +933,14 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
             )
             hidden_states = layer_outputs
 
-            # add visual features to the hidden states of first several layers
-            if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                hidden_states = self._deepstack_process(
-                    hidden_states,
-                    visual_pos_masks,
-                    deepstack_visual_embeds[layer_idx],
-                )
+            # 为了方便起见，把deepstack去掉，后续再添加
+            # # add visual features to the hidden states of first several layers
+            # if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
+            #     hidden_states = self._deepstack_process(
+            #         hidden_states,
+            #         visual_pos_masks,
+            #         deepstack_visual_embeds[layer_idx],
+            #     )
 
         hidden_states = self.norm(hidden_states)
 
@@ -958,6 +959,202 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
         hidden_states[visual_pos_masks, :] = local_this
         return hidden_states
 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class VisionTokenPruningAdaptor(nn.Module):
+    """
+    给定完整的 inputs_embeds（视觉+文本），预测每个视觉token的保留logit (adaptor_delta)。
+    最终保留概率 p_i = sigmoid(visionzip_logit_i + adaptor_delta_i)。
+    采样时使用 Gumbel top-k 保证恰好保留 k 个视觉token。
+    
+    训练时：Gumbel top-k 采样引入随机性，配合 GRPO 更新。
+    推理时：直接取 logit 的 top-k，无随机性。
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int = 4,
+        bottleneck_dim: int = 256,
+    ):
+        """
+        Args:
+            hidden_size: text embedding 的维度 (config.text_config.hidden_size)
+            num_heads: cross-attention 的头数
+            bottleneck_dim: 中间层维度，控制 adaptor 大小
+        """
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.head_dim = bottleneck_dim // num_heads
+        self.bottleneck_dim = self.head_dim * num_heads  # 确保整除
+
+        # 视觉 token 作为 query
+        self.q_proj = nn.Linear(hidden_size, self.bottleneck_dim, bias=False)
+        # 全部 token (视觉+文本) 作为 key/value
+        self.k_proj = nn.Linear(hidden_size, self.bottleneck_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size, self.bottleneck_dim, bias=False)
+
+        # 输出投影：从 bottleneck_dim -> 1 (每个视觉token一个标量)
+        # 零初始化，训练初期 adaptor_delta ≈ 0，行为等价于 VisionZip
+        self.out_proj = nn.Linear(self.bottleneck_dim, 1, bias=True)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        image_token_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            inputs_embeds: (batch_size, seq_len, hidden_size) 完整的嵌入序列（视觉token已scatter进去）
+            image_token_mask: (batch_size, seq_len) bool，True 表示该位置是视觉token
+
+        Returns:
+            adaptor_delta: (total_vision_tokens,) 所有视觉token的logit偏移量（按batch展平）
+        """
+        batch_size, seq_len, hidden_dim = inputs_embeds.shape
+
+        # --- 提取视觉token embedding 作为 query ---
+        # 逐 batch 处理，因为每个样本的视觉token数量可能不同
+        all_deltas = []
+        for b in range(batch_size):
+            mask_b = image_token_mask[b]  # (seq_len,)
+            vision_embeds = inputs_embeds[b][mask_b]  # (num_vis, hidden_size)
+            all_embeds = inputs_embeds[b]  # (seq_len, hidden_size)
+
+            num_vis = vision_embeds.shape[0]
+            if num_vis == 0:
+                continue
+
+            # Q: 视觉token, K/V: 所有token
+            q = self.q_proj(vision_embeds).view(num_vis, self.num_heads, self.head_dim).transpose(0, 1)   # (H, num_vis, D)
+            k = self.k_proj(all_embeds).view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)      # (H, seq_len, D)
+            v = self.v_proj(all_embeds).view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)      # (H, seq_len, D)
+
+            # attention
+            scale = self.head_dim ** -0.5
+            attn_weights = torch.matmul(q, k.transpose(-2, -1)) * scale  # (H, num_vis, seq_len)
+            attn_weights = F.softmax(attn_weights, dim=-1)
+            attn_out = torch.matmul(attn_weights, v)  # (H, num_vis, D)
+
+            attn_out = attn_out.transpose(0, 1).contiguous().view(num_vis, self.bottleneck_dim)  # (num_vis, bottleneck_dim)
+
+            # 输出标量 delta（零初始化，初期 ≈ 0）
+            delta = self.out_proj(attn_out).squeeze(-1)  # (num_vis,)
+            all_deltas.append(delta)
+
+        adaptor_delta = torch.cat(all_deltas, dim=0)  # (total_vision_tokens,)
+        return adaptor_delta
+
+    def compute_mask(
+        self,
+        adaptor_delta: torch.Tensor,
+        visionzip_logits: torch.Tensor,
+        keep_ratio: float,
+        num_vis_per_sample: list[int],
+        training: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        结合 VisionZip logit 和 adaptor_delta，生成 0-1 mask。
+
+        Args:
+            adaptor_delta: (total_vision_tokens,) adaptor 输出的偏移
+            visionzip_logits: (total_vision_tokens,) VisionZip 的重要性分数（logit空间）
+            keep_ratio: 保留比例，如 0.4
+            num_vis_per_sample: 每个样本的视觉token数量列表
+            training: 是否训练模式
+
+        Returns:
+            mask: (total_vision_tokens,) bool, True 表示保留
+            log_prob: (`batch`) 每个样本各自的 Plackett-Luce log probability（训练时用）
+        """
+        logits = visionzip_logits + adaptor_delta  # (total_vision_tokens,)
+
+        # 按样本分别处理（每个样本的 k 不同）
+        logit_splits = torch.split(logits, num_vis_per_sample)
+
+        all_masks = []
+        all_log_probs = []
+
+        for logits_b in logit_splits:
+            num_vis = logits_b.shape[0]
+            k = max(1, int(num_vis * keep_ratio))
+
+            if training:
+                # Gumbel top-k 采样
+                gumbel_noise = -torch.log(-torch.log(
+                    torch.rand_like(logits_b).clamp(min=1e-8)
+                ))
+                perturbed = logits_b + gumbel_noise
+            else:
+                perturbed = logits_b
+
+            # top-k 选择
+            _, selected_indices = torch.topk(perturbed, k, dim=0)
+            selected_indices_sorted, _ = torch.sort(selected_indices)
+
+            # 生成 mask
+            mask_b = torch.zeros(num_vis, dtype=torch.bool, device=logits_b.device)
+            mask_b[selected_indices_sorted] = True
+
+            # 计算 Plackett-Luce log prob
+            if training:
+                log_prob_b = self._plackett_luce_log_prob(logits_b, selected_indices_sorted)
+            else:
+                log_prob_b = torch.tensor(0.0, device=logits_b.device)
+
+            all_masks.append(mask_b)
+            all_log_probs.append(log_prob_b)
+
+        mask = torch.cat(all_masks, dim=0)
+        log_prob = torch.stack(all_log_probs)
+
+        return mask, log_prob
+
+    @staticmethod
+    def _plackett_luce_log_prob(
+        logits: torch.Tensor,
+        selected_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        计算 Plackett-Luce 分布的 log probability。
+        
+        向量化实现：利用反向 cumulative logsumexp。
+
+        Args:
+            logits: (V,) 所有视觉token的logit
+            selected_indices: (k,) 被选中的token索引（按 perturbed score 降序）
+
+        Returns:
+            log_prob: 标量
+        """
+        V = logits.shape[0]
+        k = selected_indices.shape[0]
+
+        # 把选中的排前面，未选中的排后面
+        all_indices_set = set(range(V))
+        selected_set = set(selected_indices.tolist())
+        unselected = sorted(all_indices_set - selected_set)
+        reordered_indices = torch.cat([
+            selected_indices,
+            torch.tensor(unselected, device=logits.device, dtype=selected_indices.dtype),
+        ])
+
+        sorted_logits = logits[reordered_indices]  # (V,)
+
+        # 反向 cumulative logsumexp：
+        # reverse_lse[j] = logsumexp(sorted_logits[j:])
+        reverse_lse = torch.logcumsumexp(sorted_logits.flip(0), dim=0).flip(0)  # (V,)
+
+        # log_prob = Σ_{j=0}^{k-1} (sorted_logits[j] - reverse_lse[j])
+        log_prob = (sorted_logits[:k] - reverse_lse[:k]).sum()
+
+        return log_prob
 
 @auto_docstring
 class Qwen3VLModel(Qwen3VLPreTrainedModel):
@@ -973,8 +1170,53 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
         self.language_model = Qwen3VLTextModel._from_config(config.text_config)
         self.rope_deltas = None  # cache rope_deltas here
 
+        # 定义视觉token剪枝适配器
+        self.pruning_adaptor = VisionTokenPruningAdaptor(
+            hidden_size=config.text_config.hidden_size,
+            num_heads=4,
+            bottleneck_dim=256,
+        )
+        # 默认值；若在 GRPO/SFT YAML 中设置 `vision_token_keep_ratio`，`get_model` 会在加载后覆盖。
+        self.keep_ratio = 0.4
+ 
         # Initialize weights and apply final processing
         self.post_init()
+
+    def build_inputs_embeds_for_pruning_policy(
+        self,
+        input_ids: torch.LongTensor,
+        pixel_values: torch.FloatTensor,
+        image_grid_thw: torch.LongTensor | None = None,
+    ) -> tuple[torch.Tensor, torch.BoolTensor]:
+        """
+        为多模态输入构造已 scatter 图像特征的 embeddings；视觉 backbone 不参与梯度，
+        pruning_adaptor 仅对其输出端权重求导。
+        """
+        inputs_embeds = self.get_input_embeddings()(input_ids)
+        with torch.no_grad():
+            image_outputs: BaseModelOutputWithDeepstackFeatures = self.get_image_features(
+                pixel_values, image_grid_thw, return_dict=True
+            )
+            image_vecs = image_outputs.pooler_output
+            image_vecs = torch.cat(image_vecs, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            image_mask, _ = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds, image_features=image_vecs)
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_vecs)
+
+        image_token_bool = image_mask[..., 0]
+        return inputs_embeds, image_token_bool
+
+    def compute_pruning_adaptor_delta(
+        self,
+        input_ids: torch.LongTensor,
+        pixel_values: torch.FloatTensor,
+        image_grid_thw: torch.LongTensor | None = None,
+    ) -> tuple[torch.Tensor, list[int], torch.BoolTensor]:
+        inputs_embeds, image_token_bool = self.build_inputs_embeds_for_pruning_policy(
+            input_ids, pixel_values, image_grid_thw
+        )
+        num_vis_per_sample = image_token_bool.sum(dim=1).tolist()
+        adaptor_delta = self.pruning_adaptor(inputs_embeds, image_token_bool)
+        return adaptor_delta, num_vis_per_sample, image_token_bool
 
     def get_input_embeddings(self):
         return self.language_model.get_input_embeddings()
@@ -1279,6 +1521,7 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
+        visual_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3VLModelOutputWithPast:
         r"""
@@ -1307,13 +1550,10 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
-            # 初始化vision_mask
-            def random_drop_prob_torch(mask, r):
-                keep = torch.rand_like(mask.float()) < r
-                return mask & keep
             image_token_bool = image_mask[..., 0]
-            self.visual_mask = random_drop_prob_torch(image_token_bool, 0.5)
             self.image_token_mask = image_token_bool
+            if not getattr(self, "_pruning_masks_from_trainer", False):
+                self.visual_mask = None
         else:
             # Keep dropout key masks across decode steps (no pixel_values). Clear only when not using KV cache.
             cache_len = past_key_values.get_seq_length() if past_key_values is not None else 0
