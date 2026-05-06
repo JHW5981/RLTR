@@ -899,85 +899,9 @@ class GRPOTrainer(Trainer):
                         llm_model.load_weights([(full_name, param.data)])
 
     @profiling_decorator
-    def _move_model_to_vllm(self):
-        # For DeepSpeed ZeRO-3 and FSDP, we need to gather all parameters before operations
-        deepspeed_plugin = self.accelerator.state.deepspeed_plugin
-        zero_stage_3 = deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3
-        if zero_stage_3:
-            import deepspeed
-
-            gather_if_zero3 = deepspeed.zero.GatheredParameters
-        else:
-            gather_if_zero3 = nullcontext
-
-        if is_peft_model(self.model):
-            # With PEFT and FSDP/DeepSpeed ZeRO Stage 3, we must gather the full model at once before merging, as
-            # merging adapters in a sharded manner is not supported.
-            # TODO: does this work with FSDP?
-            with gather_if_zero3(list(self.model.parameters())):
-                self.model.merge_adapter()
-
-                # Update vLLM weights while parameters are gathered
-                if self.is_fsdp_enabled:  # note if using FSDP, gather_if_zero3 is nullcontext
-                    # Update vLLM weights while parameters are gathered
-                    # For PEFT with FSDP we need to use the memory efficient post-order traversal
-                    self._sync_fsdp_params_to_vllm(self.model)
-                else:
-                    # DeepSpeed ZeRO-3 with PEFT
-                    for name, param in self.model.named_parameters():
-                        # When using PEFT, we need to recover the original parameter name and discard some parameters
-                        name = name.removeprefix("base_model.model.").replace(".base_layer", "")
-                        if self.model.prefix in name:
-                            continue
-                        # When module to save, remove its prefix and discard the original module
-                        if "original_module" in name:
-                            continue
-                        name = name.replace("modules_to_save.default.", "")
-
-                        if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                            self.vllm_client.update_named_param(name, param.data)
-                        elif self.vllm_mode == "colocate":
-                            llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                            llm_model.load_weights([(name, param.data)])
-                # Unmerge adapters while parameters are still gathered
-                self.model.unmerge_adapter()
-                # Parameters will automatically be repartitioned when exiting the context
-        else:
-            # For non-PEFT models, simply gather (if needed) and update each parameter individually.
-            if self.is_fsdp_enabled:
-                self._sync_fsdp_params_to_vllm(self.model)  # use memory-efficient post-order traversal for FSDP
-            else:
-                for name, param in self.model.named_parameters():
-                    with gather_if_zero3([param]):
-                        if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                            self.vllm_client.update_named_param(name, param.data)
-                        elif self.vllm_mode == "colocate":
-                            llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                            llm_model.load_weights([(name, param.data)])
-
-        # Reset cache on vLLM
-        if self.vllm_mode == "server" and self.accelerator.is_main_process:
-            self.vllm_client.reset_prefix_cache()
-        elif self.vllm_mode == "colocate":
-            self.llm.reset_prefix_cache()
-
-    @profiling_decorator
     def _prepare_inputs(
         self, generation_batch: dict[str, Union[torch.Tensor, Any]]
     ) -> dict[str, Union[torch.Tensor, Any]]:
-        # Prepares inputs for model training/evaluation by managing completion generation and batch handling.
-        # During training:
-        #   - Receives the local generation batch (Per-GPU batch size × steps per generation)
-        #     from the modified training dataloader instead of the standard local batch
-        #   - Generates completions once for the entire generation batch and splits it into batches of size
-        #     `per_device_train_batch_size`
-        #   - Buffers these completions and returns the appropriate slice for the current accumulation step
-        #   - Optimizes by regenerating completions only periodically (every steps_per_generation * num_iterations)
-        # During evaluation:
-        #   - The input is treated as a standard local batch (no accumulation, no multiple iterations)
-        #   - Completions are generated for each batch without buffering or reuse
-        # Returns a single local batch in both cases.
-
         mode = "train" if self.model.training else "eval"
         if mode == "train":
             generate_every = self.args.steps_per_generation * self.num_iterations
@@ -1011,32 +935,13 @@ class GRPOTrainer(Trainer):
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names)
         ):
             with profiling_context(self, reward_func_name):
-                if isinstance(reward_func, nn.Module):  # Module (no PretrainedModel) for compat with compiled models
-                    pass
-                    # if is_conversational(inputs[0]):
-                    #     messages_for_rm = [
-                    #         {"messages": p + [{"role": "assistant", "content": ct}]}
-                    #         for p, ct in zip(prompts, completions_text)
-                    #     ]
-                    #     texts = [
-                    #         apply_chat_template(x, reward_processing_class)["text"] for x in messages_for_rm
-                    #     ]
-                    # else:
-                    #     texts = [str(p) + ct for p, ct in zip(prompts, completions_text)]
-                    # reward_inputs = reward_processing_class(
-                    #     text=texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False
-                    # )
-                    # reward_inputs = super()._prepare_inputs(reward_inputs)
-                    # with torch.inference_mode():
-                    #     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]
-                else:
-                    output_reward_func = reward_func(
-                        solutions=solutions,
-                        completions=completions_text,
-                    )
-                    output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
+                output_reward_func = reward_func(
+                    solutions=solutions,
+                    completions=completions_text,
+                )
+                output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
 
-                    rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
 
         if torch.isnan(rewards_per_func).all(dim=1).any():
             nan_row_idx = torch.isnan(rewards_per_func).all(dim=1).nonzero(as_tuple=True)[0][0]
@@ -1052,71 +957,6 @@ class GRPOTrainer(Trainer):
 
         rewards_per_func = gather(rewards_per_func)
         return rewards_per_func
-
-    # @profiling_decorator
-    # def _calculate_rewards(self, inputs, completions_text: list[str], completion_ids_list: list[list[int]]):
-    #     """按 TRL/HF GRPO 习惯收集 reward；自定义标量函数会收到数据中除 prompts 外的列。"""
-    #     device = self.accelerator.device
-    #     prompts = [x["prompts"] for x in inputs]
-
-    #     rewards_per_func = torch.zeros(len(prompts), len(self.reward_funcs), device=device)
-
-    #     extra_kw: dict[str, list[Any]] = {}
-    #     omit = {"prompts"}
-    #     sample0 = inputs[0]
-    #     for key in sample0.keys():
-    #         if key in omit:
-    #             continue
-    #         extra_kw[key] = [row.get(key) for row in inputs]
-    #     if "solution" not in extra_kw and "answer" in extra_kw:
-    #         extra_kw["solution"] = extra_kw["answer"]
-
-    #     for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
-    #         zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names)
-    #     ):
-    #         with profiling_context(self, reward_func_name):
-    #             if isinstance(reward_func, nn.Module):  # Module (no PretrainedModel) for compat with compiled models
-    #                 pass
-    #                 # if is_conversational(inputs[0]):
-    #                 #     messages_for_rm = [
-    #                 #         {"messages": p + [{"role": "assistant", "content": ct}]}
-    #                 #         for p, ct in zip(prompts, completions_text)
-    #                 #     ]
-    #                 #     texts = [
-    #                 #         apply_chat_template(x, reward_processing_class)["text"] for x in messages_for_rm
-    #                 #     ]
-    #                 # else:
-    #                 #     texts = [str(p) + ct for p, ct in zip(prompts, completions_text)]
-    #                 # reward_inputs = reward_processing_class(
-    #                 #     text=texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False
-    #                 # )
-    #                 # reward_inputs = super()._prepare_inputs(reward_inputs)
-    #                 # with torch.inference_mode():
-    #                 #     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]
-    #             else:
-    #                 completions_struct = [[{"content": ct}] for ct in completions_text]
-    #                 output_reward_func = reward_func(
-    #                     prompts=prompts,
-    #                     completions=completions_struct,
-    #                     completion_ids=completion_ids_list,
-    #                     **extra_kw,
-    #                 )
-    #                 output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
-
-    #                 rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
-
-    #     if torch.isnan(rewards_per_func).all(dim=1).any():
-    #         nan_row_idx = torch.isnan(rewards_per_func).all(dim=1).nonzero(as_tuple=True)[0][0]
-    #         row_reward_kwargs = {key: val[nan_row_idx] for key, val in extra_kw.items()}
-    #         row_reward_kwargs["prompt"] = prompts[nan_row_idx]
-    #         row_reward_kwargs["completion"] = completions_text[nan_row_idx]
-    #         warnings.warn(
-    #             f"All reward functions returned None for the following kwargs: {row_reward_kwargs}. "
-    #             "Please ensure that at least one reward function returns a valid reward."
-    #         )
-
-    #     rewards_per_func = gather(rewards_per_func)
-    #     return rewards_per_func
 
     @staticmethod
     def _to_pil_image_for_vllm(image_obj: Any) -> Any:
@@ -1364,344 +1204,8 @@ class GRPOTrainer(Trainer):
     ) -> dict[str, Union[torch.Tensor, Any]]:
         if getattr(self, "pruning_grpo_active", False):
             return self._generate_and_score_completions_pruning_adaptor(inputs)
-        device = self.accelerator.device
-        mode = "train" if self.model.training else "eval"
-
-        for sample in inputs:
-            self._deserialize_messages_content_images_to_pil(sample["prompts"])
-
-        messages = [x["prompts"] for x in inputs]
-        # 去掉None的干扰，否则会导致tokenize报错
-        for conv in messages:
-            for msg in conv:
-                content = msg.get("content")
-                if not isinstance(content, list):
-                    continue
-                for part in content:
-                    if isinstance(part, dict):
-                        if part.get("text") is None:
-                            part.pop("text", None)
-                        if part.get("image") is None:
-                            part.pop("image", None)
-
-        inputs_features = self.processing_class.apply_chat_template(
-            messages, 
-            tokenize=True, 
-            add_generation_prompt=True, 
-            return_dict=True,
-            padding=True,
-            padding_side="left",
-            return_tensors="pt")
-        inputs_features = super()._prepare_inputs(inputs_features)
-        input_ids = inputs_features["input_ids"]
-        attention_mask = inputs_features["attention_mask"]
-        mm_token_type_ids = inputs_features["mm_token_type_ids"]
-        pixel_values = inputs_features["pixel_values"]
-        image_grid_thw = inputs_features["image_grid_thw"]
-
-        if self.max_prompt_length is not None:
-            input_ids = input_ids[:, -self.max_prompt_length :]
-            attention_mask = attention_mask[:, -self.max_prompt_length :]
-
-        prompt_attention_mask = attention_mask
-        prompt_length = input_ids.size(1)
-
-        # Generate completions using either vLLM or regular generation
-        if self.use_vllm:
-            # First, update the vLLM weights if needed
-            if self.state.global_step != self._last_loaded_step:
-                self._move_model_to_vllm()
-                self._last_loaded_step = self.state.global_step
-
-            # Generate completions using vLLM: gather all prompts and use them in a single call in the main process
-            if self.vllm_mode == "server":
-                pass
-                # all_prompts_text = gather_object(prompts_text)
-                # if self.accelerator.is_main_process:
-                #     # Since 'prompts' contains 'num_generations' duplicates, we first take unique prompts, and generate
-                #     # num_generations outputs for each one. This is faster than generating outputs for each duplicate
-                #     # prompt individually.
-                #     ordered_set_of_prompts = all_prompts_text[:: self.num_generations]
-                #     with profiling_context(self, "vLLM.generate"):
-                #         completion_ids = self.vllm_client.generate(
-                #             prompts=ordered_set_of_prompts,
-                #             n=self.num_generations,
-                #             repetition_penalty=self.repetition_penalty,
-                #             temperature=self.temperature,
-                #             top_p=self.top_p,
-                #             top_k=-1 if self.top_k is None else self.top_k,
-                #             min_p=0.0 if self.min_p is None else self.min_p,
-                #             max_tokens=self.max_completion_length,
-                #             generation_kwargs=self.args.generation_kwargs,
-                #         )
-                # else:
-                #     completion_ids = [None] * len(all_prompts_text)
-                # # Broadcast the completions from the main process to all processes, ensuring each process receives its
-                # # corresponding slice.
-                # completion_ids = broadcast_object_list(completion_ids, from_process=0)
-                # process_slice = slice(
-                #     self.accelerator.process_index * len(prompts),
-                #     (self.accelerator.process_index + 1) * len(prompts),
-                # )
-                # completion_ids = completion_ids[process_slice]
-
-            # Generate completions using colocated vLLM instances: each device holds vLLM copy and work on their own batch of prompts
-            elif self.vllm_mode == "colocate":
-                pass
-                # if self.guided_decoding_regex:
-                # deprecated in latest vllm-v0.20.0
-                #     guided_decoding = GuidedDecodingParams(backend="outlines", regex=self.guided_decoding_regex)
-                # else:
-                #     guided_decoding = None
-
-            #     generation_kwargs = {
-            #         "n": 1,  # vLLM on each GPU generates only 1 in colocate mode
-            #         "repetition_penalty": self.repetition_penalty,
-            #         "temperature": self.temperature,
-            #         "top_p": self.top_p,
-            #         "top_k": -1 if self.top_k is None else self.top_k,
-            #         "min_p": 0.0 if self.min_p is None else self.min_p,
-            #         "max_tokens": self.max_completion_length,
-            #     }
-            #     # "guided_decoding": guided_decoding, # deprecated in latest vllm-v0.20.0
-
-            #     if self.args.generation_kwargs is not None:
-            #         generation_kwargs.update(self.args.generation_kwargs)
-            #     sampling_params = SamplingParams(**generation_kwargs)
-
-            #     if self.vllm_tensor_parallel_size > 1:
-            #         # Gather prompts from all ranks in the TP group and flatten.
-            #         # Each rank starts with its own prompts; after gathering, all ranks see the full group set.
-            #         orig_size = len(prompts_text)
-            #         gathered_prompts = [None for _ in range(self.vllm_tensor_parallel_size)]
-            #         gathered_multi_modal_data = [None for _ in range(self.vllm_tensor_parallel_size)]
-            #         torch.distributed.all_gather_object(gathered_prompts, prompts_text, group=self.tp_group)
-            #         torch.distributed.all_gather_object(gathered_multi_modal_data, multi_modal_data, group=self.tp_group)
-            #         all_prompts_text = [p for sublist in gathered_prompts for p in sublist]
-            #         all_multi_modal_data = [mm for sublist in gathered_multi_modal_data for mm in sublist]
-            #     else:
-            #         all_prompts_text = prompts_text
-            #         all_multi_modal_data = multi_modal_data
-            #         all_mm_processor_kwargs = mm_processor_kwargs
-
-            #     # `datasets.map` serializes PIL images into {"bytes", "path"} dicts.
-            #     # Convert them back to PIL before calling vLLM.
-            #     all_multi_modal_data = self._normalize_vllm_multi_modal_data(all_multi_modal_data)
-            #     if len(all_prompts_text) != len(all_multi_modal_data):
-            #         raise ValueError(
-            #             "Length mismatch before vLLM.generate: "
-            #             f"{len(all_prompts_text)=} vs {len(all_multi_modal_data)=}. "
-            #             "Prompt / multi_modal_data alignment is required for multimodal generation."
-            #         )
-
-            #     with profiling_context(self, "vLLM.generate"):
-            #         all_outputs = self.llm.generate(
-            #             [
-            #                 {
-            #                     "prompt": all_prompts_t,
-            #                     "multi_modal_data": multi_modal_d,
-            #                     "mm_processor_kwargs": mm_processor_kwargs_d
-            #                 } for all_prompts_t, multi_modal_d, mm_processor_kwargs_d in zip(all_prompts_text, all_multi_modal_data, all_mm_processor_kwargs)
-            #             ], 
-            #             sampling_params=sampling_params, use_tqdm=False)
-
-            #     completion_ids = [output.token_ids for outputs in all_outputs for output in outputs.outputs]
-
-            #     if self.vllm_tensor_parallel_size > 1:
-            #         # Slice completions for this rank within its TP group.
-            #         # Each rank generates all outputs — we keep only our share.
-            #         local_rank_in_group = torch.distributed.get_rank(group=self.tp_group)
-            #         tp_slice = slice(local_rank_in_group * orig_size, (local_rank_in_group + 1) * orig_size)
-            #         completion_ids = completion_ids[tp_slice]
-
-            # # Pad the completions, and concatenate them with the prompts
-            # completion_ids = [torch.tensor(ids, device=device) for ids in completion_ids]
-            # completion_ids = pad(completion_ids, padding_value=self.processing_class.tokenizer.pad_token_id)
-            # prompt_completion_ids = torch.cat([prompt_ids, completion_ids], dim=1)
         else:
-            # Regular generation path
-            with unwrap_model_for_generation(
-                self.model_wrapped, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
-            ) as unwrapped_model:
-                with (
-                    FSDP.summon_full_params(self.model_wrapped, recurse=False)
-                    if self.is_fsdp_enabled
-                    else nullcontext()
-                ):
-                    prompt_completion_ids = unwrapped_model.generate(
-                        input_ids=input_ids,
-                        attention_mask=prompt_attention_mask,
-                        pixel_values=pixel_values,
-                        image_grid_thw=image_grid_thw,
-                        mm_token_type_ids=mm_token_type_ids,
-                        generation_config=self.generation_config,
-                    )
-
-            # Compute prompt length and extract completion ids
-            prompt_ids = prompt_completion_ids[:, :prompt_length]
-            completion_ids = prompt_completion_ids[:, prompt_length:]
-
-        # Mask everything after the first EOS token
-        is_eos = completion_ids == self.processing_class.tokenizer.eos_token_id
-        eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
-        eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
-        sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
-        completion_mask = (sequence_indices <= eos_idx.unsqueeze(1)).int()
-
-        # Convert tensor to a list of lists of token IDs. This will be passed to the reward function, avoiding the need
-        # to re-tokenize completions if the reward is computed from tokens.
-        completion_ids_list = [
-            [id.item() for id, m in zip(row, mask_row) if m] for row, mask_row in zip(completion_ids, completion_mask)
-        ]
-
-        # Sum along sequence dimension (dim=1) to get completion length per sequence, used for logging
-        completion_lengths = completion_mask.sum(1)
-
-        # If mask_truncated_completions is enabled, zero out truncated completions in completion_mask
-        if self.mask_truncated_completions:
-            truncated_completions = ~is_eos.any(dim=1)
-            completion_mask = completion_mask * (~truncated_completions).unsqueeze(1).int()
-
-        # Concatenate prompt_mask with completion_mask for logit computation
-        attention_mask = torch.cat([prompt_attention_mask, completion_mask], dim=1)  # (B, P+C)
-
-        logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
-        batch_size = self.args.per_device_train_batch_size if mode == "train" else self.args.per_device_eval_batch_size
-
-        with torch.no_grad():
-            # When using num_iterations == 1 and steps_per_generation <= gradient_accumulation_steps
-            # old_per_token_logps == per_token_logps, so we can skip it's computation here, and use
-            # per_token_logps.detach() instead.
-            if self.num_iterations > 1 or self.args.steps_per_generation > self.args.gradient_accumulation_steps:
-                old_per_token_logps = self._get_per_token_logps(
-                    self.model, prompt_completion_ids, attention_mask, logits_to_keep, batch_size
-                )
-            else:
-                old_per_token_logps = None
-
-            # Compute the per-token log probabilities for the reference model
-            if self.beta != 0.0:
-                if self.ref_model is not None:
-                    ref_per_token_logps = self._get_per_token_logps(
-                        self.ref_model, prompt_completion_ids, attention_mask, logits_to_keep
-                    )
-                else:
-                    with self.accelerator.unwrap_model(self.model).disable_adapter():
-                        ref_per_token_logps = self._get_per_token_logps(
-                            self.model, prompt_completion_ids, attention_mask, logits_to_keep
-                        )
-            else:
-                ref_per_token_logps = None
-
-        # Decode the generated completions
-        completions_text = self.processing_class.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
-        rewards_per_func = self._calculate_rewards(inputs, completions_text, completion_ids_list)
-
-        # Apply weights to each reward function's output and sum
-        rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
-
-        # Compute grouped-wise rewards
-        mean_grouped_rewards = rewards.view(-1, self.num_generations).mean(dim=1)
-        std_grouped_rewards = rewards.view(-1, self.num_generations).std(dim=1)
-        is_std_zero = torch.isclose(std_grouped_rewards, torch.zeros_like(std_grouped_rewards))
-
-        # Normalize the rewards to compute the advantages
-        mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
-        std_grouped_rewards = std_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
-        advantages = rewards - mean_grouped_rewards
-        if self.scale_rewards:
-            advantages = advantages / (std_grouped_rewards + 1e-4)
-
-        # Slice to keep only the local part of the data
-        process_slice = slice(
-            self.accelerator.process_index * len(messages),
-            (self.accelerator.process_index + 1) * len(messages),
-        )
-        all_process_advantages = advantages.clone()  # keep the aggregated advantages for logging
-        advantages = advantages[process_slice]
-
-        # Log the metrics
-        if mode == "train":
-            self.state.num_input_tokens_seen += self.accelerator.gather(attention_mask.sum()).sum().item()
-        self._metrics[mode]["num_tokens"] = [self.state.num_input_tokens_seen]
-
-        # Log completion lengths, mean, min, max
-        agg_completion_lengths = self.accelerator.gather(completion_lengths)
-        self._metrics[mode]["completions/mean_length"].append(agg_completion_lengths.float().mean().item())
-        self._metrics[mode]["completions/min_length"].append(agg_completion_lengths.float().min().item())
-        self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
-
-        # Identify sequences that terminated with EOS and log their lengths
-        agg_terminated_with_eos = self.accelerator.gather(is_eos.any(dim=1))
-        term_completion_lengths = agg_completion_lengths[agg_terminated_with_eos]
-        clipped_completions_ratio = 1 - len(term_completion_lengths) / len(agg_completion_lengths)
-        self._metrics[mode]["completions/clipped_ratio"].append(clipped_completions_ratio)
-        if len(term_completion_lengths) == 0:  # edge case where no terminated sequences are found
-            term_completion_lengths = torch.zeros(1, device=device)
-        self._metrics[mode]["completions/mean_terminated_length"].append(term_completion_lengths.float().mean().item())
-        self._metrics[mode]["completions/min_terminated_length"].append(term_completion_lengths.float().min().item())
-        self._metrics[mode]["completions/max_terminated_length"].append(term_completion_lengths.float().max().item())
-
-        # Calculate mean reward per function, but only for samples where the function was applied (non-NaN values)
-        for i, reward_func_name in enumerate(self.reward_func_names):
-            mean_rewards = torch.nanmean(rewards_per_func[:, i]).item()
-            self._metrics[mode][f"rewards/{reward_func_name}/mean"].append(mean_rewards)
-            std_rewards = nanstd(rewards_per_func[:, i]).item()
-            self._metrics[mode][f"rewards/{reward_func_name}/std"].append(std_rewards)
-        self._metrics[mode]["reward"].append(mean_grouped_rewards.mean().item())
-        self._metrics[mode]["reward_std"].append(std_grouped_rewards.mean().item())
-        self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
-
-        # Log prompt and completion texts
-        prompts_text = self.processing_class.tokenizer.batch_decode(prompt_ids, skip_special_tokens=True)
-        self._textual_logs["prompt"].extend(gather_object(prompts_text))
-        self._textual_logs["completion"].extend(gather_object(completions_text))
-        for i, name in enumerate(self.reward_func_names):
-            self._textual_logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
-        self._textual_logs["advantages"].extend(all_process_advantages.tolist())
-
-        return {
-            "prompt_ids": prompt_ids,
-            "prompt_mask": prompt_attention_mask,
-            "completion_ids": completion_ids,
-            "completion_mask": completion_mask,
-            "advantages": advantages,
-            "old_per_token_logps": old_per_token_logps,
-            "ref_per_token_logps": ref_per_token_logps,
-        }
-
-    def compute_liger_loss(self, unwrapped_model, inputs):
-        # Compute the per-token log probabilities for the model
-        prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
-        completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
-        input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
-        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
-        logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
-
-        # get the last hidden state of the model
-        last_hidden_state = self._get_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
-
-        # compute loss and metrics using liger grpo loss
-        loss, metrics = self.liger_grpo_loss(
-            _input=last_hidden_state,
-            lin_weight=unwrapped_model.lm_head.weight,
-            selected_token_ids=completion_ids,
-            attention_mask=completion_mask,
-            advantages=inputs["advantages"],
-            bias=unwrapped_model.lm_head.bias,
-            old_per_token_logps=inputs["old_per_token_logps"],
-            ref_per_token_logps=inputs["ref_per_token_logps"],
-        )
-        # Extract metrics from the liger_grpo_loss output
-        # KL divergence is the first metric when beta is non-zero
-        mean_kl = metrics[0] if self.beta != 0.0 else None
-        clip_ratio = metrics[-1]
-
-        mode = "train" if self.model.training else "eval"
-        if self.beta != 0.0:
-            self._metrics[mode]["kl"].append(self.accelerator.gather(mean_kl).mean().item())
-        self._metrics[mode]["clip_ratio"].append(self.accelerator.gather(clip_ratio).mean().item())
-        return loss
+            raise ValueError("`pruning_grpo_active` 应该一直被设置为True")
 
     def training_step(
         self,
@@ -1713,6 +1217,8 @@ class GRPOTrainer(Trainer):
         if not getattr(self, "pruning_grpo_active", False):
             return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
 
+        # 由于在`_prepare_inputs`中，`split_tensor_dict`把`mask_log_probs`给分开了
+        # 计算图在多步反向传播求梯度的时候被清理了，这里需要它别清理
         accel = self.accelerator
         orig_backward = accel.backward
 
@@ -1867,7 +1373,7 @@ class GRPOTrainer(Trainer):
             model_name = Path(self.args.output_dir).name
         else:
             model_name = self.args.hub_model_id.split("/")[-1]
-        # self.create_model_card(model_name=model_name)
+        self.create_model_card(model_name=model_name)
         super()._save_checkpoint(model, trial)
 
     def create_model_card(

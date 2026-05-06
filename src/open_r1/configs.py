@@ -331,6 +331,16 @@ class GRPOScriptArguments(ScriptArguments):
         default="prompt",
         metadata={"help": "Column to use as prompts for training."},
     )
+    dataset_map_num_proc: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Parallel worker processes for HuggingFace `datasets.map` when building GRPO VL prompts "
+                "(image resize, bbox draw). None or 1: single-process sequential (default). "
+                "Integer > 1 sets `map(num_proc=...)`. Uses multiprocessing, not threads; uses more RAM."
+            )
+        },
+    )
 
     e2b_router_url: Optional[str] = field(
         default=None,

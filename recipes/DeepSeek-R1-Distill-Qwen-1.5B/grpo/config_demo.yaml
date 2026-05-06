@@ -2,8 +2,8 @@
 model_name_or_path: /home/jihuawei/weights/Qwen/Qwen3-VL-2B-Instruct
 model_revision: main
 dtype: bfloat16
-# attn_implementation: flash_attention_2
-attn_implementation: eager
+attn_implementation: flash_attention_2
+# attn_implementation: eager
 # Qwen3-VL 视觉 token 剪枝保留比例（载入后写入 `model.model.keep_ratio`）
 vision_token_keep_ratio: 0.2
 
@@ -38,12 +38,12 @@ lr_scheduler_kwargs:
 max_prompt_length: 1024
 max_completion_length: 64
 max_steps: -1
-num_generations: 14
+num_generations: 10
 num_train_epochs: 1
 output_dir: /home/jihuawei/workspace/RLTR/data/DeepSeek-R1-Distill-Qwen-1.5B-GRPO
 # overwrite_output_dir: true
-per_device_eval_batch_size: 56
-per_device_train_batch_size: 56
+per_device_eval_batch_size: 40
+per_device_train_batch_size: 40
 vllm_gpu_memory_utilization: 0.7
 push_to_hub: false
 report_to:

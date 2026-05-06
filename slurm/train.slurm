@@ -1,13 +1,12 @@
 #!/bin/bash
 #SBATCH --job-name=rltr-grpo
 #SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
 #SBATCH --nodes=1
-# SBATCH：GRES 必须与集群 sacctmgr/scontrol 里定义的完全一致。
-# 你先前 salloc 成功用的是 gpu:nvidia_a800_80gb_pcie:1，这里按 2 卡改；若仍 PD，用 scontrol show node node5 核对 Gres= 字段。
-#SBATCH --gres=gpu:nvidia_a800_80gb_pcie:2
+#SBATCH --gres=gpu:nvidia_a800_80gb_pcie:8
 #SBATCH --mem=100G
 #SBATCH --partition=A800
-#SBATCH --nodelist=node5
+#SBATCH --nodelist=node4
 #SBATCH --output=/home/jihuawei/workspace/RLTR/logs/%x-%j.out
 #SBATCH --error=/home/jihuawei/workspace/RLTR/logs/%x-%j.err
 #SBATCH --time=24:00:00
@@ -15,7 +14,7 @@
 # 工程根目录（提交任务前无需 cd，脚本内会 cd 到这里）
 PROJECT_ROOT="${PROJECT_ROOT:-/home/jihuawei/workspace/RLTR}"
 # 本节点 GPU 数，需与 #SBATCH --gres=...:N 里的 N 一致
-GPUS_PER_NODE="${GPUS_PER_NODE:-2}"
+GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 
 if [[ "$*" == *"--help"* ]]; then
   echo "Usage: sbatch [Slurm options] slurm/train.slurm [options]"
