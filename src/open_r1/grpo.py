@@ -11,7 +11,7 @@ from dataset import prepare_grpo_vl_dataset
 from open_r1.configs import GRPOConfig, GRPOScriptArguments, RLTRModelConfig
 from open_r1.rewards import get_reward_funcs
 from open_r1.utils import get_model, get_tokenizer
-from open_r1.utils.callbacks import get_callbacks
+from open_r1.utils.callbacks import VisionTokenKeepRatioAnnealCallback, get_callbacks
 from open_r1.utils.wandb_logging import init_wandb_training
 from open_r1.grpo_trainer import GRPOTrainer
 from trl import TrlParser, get_peft_config
@@ -85,6 +85,8 @@ def main(script_args, training_args, model_args):
         callbacks=get_callbacks(training_args, model_args),
         processing_class=tokenizer,
     )
+    if model_args.vision_token_keep_ratio_end is not None:
+        trainer.add_callback(VisionTokenKeepRatioAnnealCallback(trainer, model_args))
 
     ###############
     # Training loop

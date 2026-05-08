@@ -129,10 +129,34 @@ class RLTRModelConfig(trl.ModelConfig):
         metadata={
             "help": (
                 "Vision token keep ratio when using Qwen3-VL pruning; applied to "
-                "`model.model.keep_ratio` after `from_pretrained` if the inner model exposes it."
+                "`model.model.keep_ratio` after `from_pretrained` if the inner model exposes it. "
+                "When `vision_token_keep_ratio_end` is set: this is the **first-epoch anchor**; if "
+                "`vision_token_keep_ratio` > `vision_token_keep_ratio_end`, ratios step **down** each epoch; "
+                "if smaller, they step **up** to the end value."
             )
         },
     )
+    vision_token_keep_ratio_end: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": (
+                "If set, epoch-wise step annealing between this value and `vision_token_keep_ratio`: "
+                "each epoch uses a fixed ratio, moving by |end-start|/num_train_epochs per epoch until the last "
+                "epoch equals this value (high→low when start>end, low→high when start<end)."
+            )
+        },
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        end = self.vision_token_keep_ratio_end
+        if end is not None:
+            start = self.vision_token_keep_ratio
+            if not (0 < start <= 1.0 and 0 < end <= 1.0):
+                raise ValueError(
+                    "`vision_token_keep_ratio` and `vision_token_keep_ratio_end` must be in (0, 1]. "
+                    f"Got start={start}, end={end}."
+                )
 
 
 # TODO: add the shared options with a mixin to reduce code duplication

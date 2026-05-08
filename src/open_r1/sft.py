@@ -44,7 +44,7 @@ from transformers.trainer_utils import get_last_checkpoint
 
 from open_r1.configs import RLTRModelConfig, ScriptArguments, SFTConfig
 from open_r1.utils import get_dataset, get_model, get_tokenizer
-from open_r1.utils.callbacks import get_callbacks
+from open_r1.utils.callbacks import VisionTokenKeepRatioAnnealCallback, get_callbacks
 from open_r1.utils.wandb_logging import init_wandb_training
 from trl import SFTTrainer, TrlParser, get_peft_config, setup_chat_format
 
@@ -107,6 +107,8 @@ def main(script_args, training_args, model_args):
         peft_config=get_peft_config(model_args),
         callbacks=get_callbacks(training_args, model_args),
     )
+    if model_args.vision_token_keep_ratio_end is not None:
+        trainer.add_callback(VisionTokenKeepRatioAnnealCallback(trainer, model_args))
 
     ###############
     # Training loop

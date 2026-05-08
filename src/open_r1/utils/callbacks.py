@@ -14,15 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import subprocess
-from typing import List
+from typing import Any, List
 
-from transformers import TrainerCallback
+from transformers import Trainer, TrainerCallback
 from transformers.trainer_callback import TrainerControl, TrainerState
 from transformers.training_args import TrainingArguments
 
 from .evaluation import run_benchmark_jobs
 from .hub import push_to_hub_revision
+from .model_utils import set_vision_token_keep_ratio_on_policy
+
+logger = logging.getLogger(__name__)
 
 
 def is_slurm_available() -> bool:
@@ -80,6 +84,56 @@ class PushToHubRevisionCallback(TrainerCallback):
 CALLBACKS = {
     "push_to_hub_revision": PushToHubRevisionCallback,
 }
+
+
+class VisionTokenKeepRatioAnnealCallback(TrainerCallback):
+    """每个 epoch 开始时把 Qwen3-VL `keep_ratio` 设为该 epoch 的常数（相对上一 epoch 固定步长升高或降低）。"""
+
+    def __init__(self, trainer: Trainer, model_config: Any) -> None:
+        self.trainer = trainer
+        self.model_config = model_config
+
+    @staticmethod
+    def _compute_ratio(epoch_idx: int, num_epochs: int, start: float, end: float) -> float:
+        """第 k 个 epoch（0-based）：每步 |end-start|/N；最后一轮恰为 end（start>end 为降，start<end 为升）。"""
+        N = max(int(num_epochs), 1)
+        if start == end:
+            return float(start)
+        if start > end:
+            return float(start - (epoch_idx + 1) * (start - end) / N)
+        return float(start + (epoch_idx + 1) * (end - start) / N)
+
+    def on_epoch_begin(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs,
+    ):
+        num_epochs = int(args.num_train_epochs)
+        epoch_idx = int(state.epoch)
+        start = float(self.model_config.vision_token_keep_ratio)
+        end = float(self.model_config.vision_token_keep_ratio_end)
+        ratio = self._compute_ratio(epoch_idx, num_epochs, start, end)
+        direction = "flat" if start == end else ("step-up" if start < end else "step-down")
+        root = self.trainer.accelerator.unwrap_model(self.trainer.model)
+        if set_vision_token_keep_ratio_on_policy(root, ratio):
+            if self.trainer.accelerator.is_main_process:
+                logger.info(
+                    "Vision keep_ratio (%s): epoch %s/%s -> keep_ratio=%.6f (anchors %s -> %s)",
+                    direction,
+                    epoch_idx + 1,
+                    num_epochs,
+                    ratio,
+                    start,
+                    end,
+                )
+        elif self.trainer.accelerator.is_main_process:
+            logger.warning(
+                "VisionTokenKeepRatioAnnealCallback: could not find `keep_ratio` on policy; skip ratio=%s",
+                ratio,
+            )
+        return control
 
 
 def get_callbacks(train_config, model_config) -> List[TrainerCallback]:

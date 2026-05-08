@@ -4,8 +4,15 @@ model_revision: main
 dtype: bfloat16
 attn_implementation: flash_attention_2
 attn_implementation: eager
-# Qwen3-VL 视觉 token 剪枝保留比例（载入后写入 `model.model.keep_ratio`）
+# Qwen3-VL 视觉 token 剪枝。未设置 end 时为固定比例；设置 end 后每 epoch 跳固定步长：
+#   vision_token_keep_ratio > end → 从高往低；vision_token_keep_ratio < end → 从低往高；最后一个 epoch = end
 vision_token_keep_ratio: 0.2
+# 从高到低示例：每 epoch 减 (0.8-0.2)/N，第 N 个 epoch = 0.2
+# vision_token_keep_ratio: 0.8
+# vision_token_keep_ratio_end: 0.2
+# 从低到高示例：每 epoch 加 (0.8-0.2)/N，第 N 个 epoch = 0.8
+# vision_token_keep_ratio: 0.2
+# vision_token_keep_ratio_end: 0.8
 # 数据集处理并行进程数
 dataset_map_num_proc: 8
 

@@ -10,14 +10,40 @@ from ..configs import GRPOConfig, SFTConfig
 logger = logging.getLogger(__name__)
 
 
+def set_vision_token_keep_ratio_on_policy(unwrapped_model: object, ratio: float) -> bool:
+    """
+    Set Qwen3-VL visual `keep_ratio` on an already accelerator-unwrapped policy (handles PEFT).
+
+    Plain `*ForConditionalGeneration`: `unwrapped_model.model.keep_ratio`.
+    PEFT causal LM: `unwrapped_model.base_model.model.model.keep_ratio` when structured as LoRA + Qwen3-VL.
+    """
+    root = unwrapped_model
+    inner = getattr(root, "model", None)
+    if inner is not None and hasattr(inner, "keep_ratio"):
+        inner.keep_ratio = float(ratio)
+        return True
+    bm = getattr(root, "base_model", None)
+    if bm is None:
+        return False
+    hosted = getattr(bm, "model", None)
+    if hosted is None:
+        return False
+    vl = getattr(hosted, "model", None)
+    if vl is not None and hasattr(vl, "keep_ratio"):
+        vl.keep_ratio = float(ratio)
+        return True
+    if hasattr(hosted, "keep_ratio"):
+        hosted.keep_ratio = float(ratio)
+        return True
+    return False
+
+
 def _maybe_set_vision_token_keep_ratio(model: object, model_args: ModelConfig) -> None:
     """Override `keep_ratio` on the inner multimodal backbone when configuring from YAML."""
     kr = getattr(model_args, "vision_token_keep_ratio", None)
     if kr is None:
         return
-    inner = getattr(model, "model", None)
-    if inner is not None and hasattr(inner, "keep_ratio"):
-        inner.keep_ratio = float(kr)
+    set_vision_token_keep_ratio_on_policy(model, float(kr))
 
 
 def _adjust_liger_config_for_local_qwen3vl(training_args: SFTConfig | GRPOConfig) -> None:

@@ -13,8 +13,11 @@
 
 # 工程根目录（提交任务前无需 cd，脚本内会 cd 到这里）
 PROJECT_ROOT="${PROJECT_ROOT:-/home/jihuawei/workspace/RLTR}"
-# 本节点 GPU 数，需与 #SBATCH --gres=...:N 里的 N 一致
+# 本节点 GPU 数，需与 #SBATCH --gres=...:N 里的 N 一致（或与实际可见卡数一致）
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
+# 跳过物理 GPU 0（常用 1–7）：sbatch 前 export EXCLUDE_PHYSICAL_GPU0=1
+# 或 export TRAIN_CUDA_VISIBLE_DEVICES=1,2,3,4,5,6,7（优先级更高，可自定义列表）
+EXCLUDE_PHYSICAL_GPU0="${EXCLUDE_PHYSICAL_GPU0:-0}"
 
 if [[ "$*" == *"--help"* ]]; then
   echo "Usage: sbatch [Slurm options] slurm/train.slurm [options]"
@@ -35,6 +38,11 @@ if [[ "$*" == *"--help"* ]]; then
   echo "  --dp N                   vLLM data parallel（默认 1）"
   echo "  --tp N                   vLLM tensor parallel（默认 1）"
   echo "  --args \"ARGS\"          透传给训练脚本的额外参数"
+  echo ""
+  echo "环境变量:"
+  echo "  TRAIN_CUDA_VISIBLE_DEVICES   若设置则 export 为 CUDA_VISIBLE_DEVICES（如 1,2,3,4,5,6,7 跳过物理 0）"
+  echo "  EXCLUDE_PHYSICAL_GPU0=1      等价于使用 1,2,3,4,5,6,7（仅当未设置 TRAIN_CUDA_VISIBLE_DEVICES）"
+  echo "  GPUS_PER_NODE                进程数请与此及可见 GPU 数量一致"
   exit 0
 fi
 
@@ -182,6 +190,15 @@ MASTER_PORT="${MASTER_PORT:-6000}"
 TRAIN_NODES=("${NODELIST[@]}")
 
 export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
+
+# 训练只使用列出的物理 GPU；覆盖 Slurm 注入的 CUDA_VISIBLE_DEVICES（整节点独占时常见）
+if [[ -n "${TRAIN_CUDA_VISIBLE_DEVICES:-}" ]]; then
+  export CUDA_VISIBLE_DEVICES="$TRAIN_CUDA_VISIBLE_DEVICES"
+  echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES (from TRAIN_CUDA_VISIBLE_DEVICES)"
+elif [[ "$EXCLUDE_PHYSICAL_GPU0" == "1" || "$EXCLUDE_PHYSICAL_GPU0" == "true" ]]; then
+  export CUDA_VISIBLE_DEVICES=1,2,3,4,5,6,7
+  echo "EXCLUDE_PHYSICAL_GPU0: CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+fi
 
 USE_VLLM="false"
 if [[ -f "$CONFIG_FILE" ]] && grep -qE '^\s*use_vllm:\s*true' "$CONFIG_FILE"; then
