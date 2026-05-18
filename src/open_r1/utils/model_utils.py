@@ -30,10 +30,10 @@ def set_vision_token_keep_ratio_on_policy(unwrapped_model: object, ratio: float)
         return False
     vl = getattr(hosted, "model", None)
     if vl is not None and hasattr(vl, "keep_ratio"):
-        vl.keep_ratio = float(ratio)
+        vl.keep_ratio.data = float(ratio)
         return True
     if hasattr(hosted, "keep_ratio"):
-        hosted.keep_ratio = float(ratio)
+        hosted.keep_ratio.data = float(ratio)
         return True
     return False
 
@@ -82,8 +82,8 @@ def get_tokenizer(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig
         if training_args.chat_template is not None:
             tokenizer.chat_template = training_args.chat_template
     elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3.5模型
-        from models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
-        tokenizer = Qwen3VLProcessor.from_pretrained(model_args.model_name_or_path)
+        from models.rltrqwen3_vl.processing_rltrqwen3_vl import RLTRQwen3VLProcessor
+        tokenizer = RLTRQwen3VLProcessor.from_pretrained(model_args.model_name_or_path, max_pixels=model_args.max_pixels, min_pixels=model_args.min_pixels)
         if training_args.chat_template is not None:
             tokenizer.tokenizer.chat_template = training_args.chat_template
     else:
@@ -132,7 +132,7 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
         )
         model.config.text_config.use_cache = False if training_args.gradient_checkpointing else True
     elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3.5模型
-        from models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
+        from models.rltrqwen3_vl.modeling_rltrqwen3_vl import RLTRQwen3VLForConditionalGeneration
         torch_dtype = (
             model_args.dtype if model_args.dtype in ["auto", None] else getattr(torch, model_args.dtype)
         )
@@ -143,7 +143,7 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
             device_map=get_kbit_device_map() if quantization_config is not None else None,
             quantization_config=quantization_config,
         )
-        model = Qwen3VLForConditionalGeneration.from_pretrained(
+        model = RLTRQwen3VLForConditionalGeneration.from_pretrained(
             model_args.model_name_or_path,
             **model_kwargs,
         )

@@ -27,4 +27,4 @@ _morph_available = _is_package_available("morphcloud")
 
 
 def is_morph_available() -> bool:
-    return _morph_available[0] # 版本适配
+    return _morph_available # 版本适配

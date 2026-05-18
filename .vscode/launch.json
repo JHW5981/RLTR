@@ -1,0 +1,55 @@
+{
+    // 使用 IntelliSense 了解相关属性。 
+    // 悬停以查看现有属性的描述。
+    // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "调试RLTR调试程序",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                "--model",
+                "rltrqwen3_vl",
+                "--model_args",
+                "pretrained=/home/jihuawei/storage/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO_lr1e-4_ep5_ratio0.2,attn_implementation=eager,max_pixels=1003520,min_pixels=14112",
+                "--tasks",
+                "mme",
+                "--batch_size",
+                "1",
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": false
+        },
+        {
+            "name": "调试RLTR GRPO程序",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                "--config",
+                "/home/jihuawei/storage/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/grpo/config_demo_refcoco.yaml"
+            ],
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "调试RLTR GRPO程序MME",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                "--config",
+                "/home/jihuawei/storage/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/grpo/config_demo_mme.yaml"
+            ],
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "Python 调试程序: 当前文件",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal"
+        }
+    ]
+}

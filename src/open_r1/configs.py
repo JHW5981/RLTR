@@ -146,6 +146,14 @@ class RLTRModelConfig(trl.ModelConfig):
             )
         },
     )
+    min_pixels: int = field(
+        default=14112,
+        metadata={"help": "Minimum number of image pixels for Qwen3-VL processor. Passed to RLTRQwen3VLProcessor.from_pretrained."},
+    )
+    max_pixels: int = field(
+        default=1003520,
+        metadata={"help": "Maximum number of image pixels for Qwen3-VL processor. Passed to RLTRQwen3VLProcessor.from_pretrained."},
+    )
 
     def __post_init__(self):
         super().__post_init__()

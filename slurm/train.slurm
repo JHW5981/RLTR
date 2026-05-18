@@ -1,18 +1,19 @@
 #!/bin/bash
 #SBATCH --job-name=rltr-grpo
-#SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=16
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:nvidia_a800_80gb_pcie:8
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=32
+#SBATCH --partition=RTX4090
+#SBATCH --nodelist=main-2
+#SBATCH --gres=gpu:nvidia_geforce_rtx_4090:8
 #SBATCH --mem=100G
-#SBATCH --partition=A800
-#SBATCH --nodelist=node4
-#SBATCH --output=/home/jihuawei/workspace/RLTR/logs/%x-%j.out
-#SBATCH --error=/home/jihuawei/workspace/RLTR/logs/%x-%j.err
 #SBATCH --time=24:00:00
+#SBATCH --output=/home/jihuawei/storage/workspace/RLTR/logs/%x-%j.out
+#SBATCH --error=/home/jihuawei/storage/workspace/RLTR/logs/%x-%j.err
+#SBATCH --exclusive
 
 # 工程根目录（提交任务前无需 cd，脚本内会 cd 到这里）
-PROJECT_ROOT="${PROJECT_ROOT:-/home/jihuawei/workspace/RLTR}"
+PROJECT_ROOT="${PROJECT_ROOT:-/home/jihuawei/storage/workspace/RLTR}"
 # 本节点 GPU 数，需与 #SBATCH --gres=...:N 里的 N 一致（或与实际可见卡数一致）
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 # 跳过物理 GPU 0（常用 1–7）：sbatch 前 export EXCLUDE_PHYSICAL_GPU0=1
@@ -190,6 +191,22 @@ MASTER_PORT="${MASTER_PORT:-6000}"
 TRAIN_NODES=("${NODELIST[@]}")
 
 export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
+
+
+# HuggingFace 环境变量（可选，推荐设置 HF_HOME 到本地路径以避免集群 Weka 相关问题；如已设置 HF_ENDPOINT 镜像站则离线时建议 unset）
+export HF_HOME="/home/jihuawei/storage/hf_cache"
+export HF_HUB_CACHE="/home/jihuawei/storage/hf_cache/hub"
+export HF_DATASETS_CACHE="/home/jihuawei/storage/hf_cache/datasets"
+export HF_TOKEN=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
+
+export HF_HUB_OFFLINE=0
+export HF_DATASETS_OFFLINE=0
+export TRANSFORMERS_OFFLINE=0
+
+# 如果之前设置了镜像站，离线时建议取消
+unset HF_ENDPOINT
+
+
 
 # 训练只使用列出的物理 GPU；覆盖 Slurm 注入的 CUDA_VISIBLE_DEVICES（整节点独占时常见）
 if [[ -n "${TRAIN_CUDA_VISIBLE_DEVICES:-}" ]]; then

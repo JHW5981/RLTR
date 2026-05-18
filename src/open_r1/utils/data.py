@@ -20,7 +20,14 @@ def get_dataset(args: ScriptArguments) -> DatasetDict:
     """
     if args.dataset_name and not args.dataset_mixture:
         logger.info(f"Loading dataset: {args.dataset_name}")
-        return datasets.load_dataset(args.dataset_name, args.dataset_config)
+        ds = datasets.load_dataset(
+            dataset_config.id,
+            dataset_config.config,
+            split=dataset_config.split,
+        )
+        if dataset_config.columns is not None:
+            ds = ds.select_columns(dataset_config.columns)
+        return ds
     elif args.dataset_mixture:
         logger.info(f"Creating dataset mixture with {len(args.dataset_mixture.datasets)} datasets")
         seed = args.dataset_mixture.seed
@@ -47,17 +54,7 @@ def get_dataset(args: ScriptArguments) -> DatasetDict:
             combined_dataset = concatenate_datasets(datasets_list)
             combined_dataset = combined_dataset.shuffle(seed=seed)
             logger.info(f"Created dataset mixture with {len(combined_dataset)} examples")
-
-            if args.dataset_mixture.test_split_size is not None:
-                combined_dataset = combined_dataset.train_test_split(
-                    test_size=args.dataset_mixture.test_split_size, seed=seed
-                )
-                logger.info(
-                    f"Split dataset into train and test sets with test size: {args.dataset_mixture.test_split_size}"
-                )
-                return combined_dataset
-            else:
-                return DatasetDict({"train": combined_dataset})
+            return combined_dataset
         else:
             raise ValueError("No datasets were loaded from the mixture configuration")
 

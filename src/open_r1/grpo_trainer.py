@@ -238,7 +238,16 @@ def shuffle_tensor_dict(tensor_dict: dict[str, Optional[torch.Tensor]]) -> dict[
     first_tensor = next(tensor for tensor in tensor_dict.values() if tensor is not None)
     batch_size = first_tensor.shape[0]
     permutation = torch.randperm(batch_size)
-    return {key: tensor[permutation] if tensor is not None else None for key, tensor in tensor_dict.items()}
+    return_dict = {}
+    for key, tensor in tensor_dict.items():
+        if tensor is not None:
+            if key == "completions_text":
+                return_dict[key] = [tensor[i] for i in permutation.tolist()]
+            else:
+                return_dict[key] = tensor[permutation]
+        else:
+            return_dict[key] = None
+    return return_dict
 
 
 def nanmin(tensor: torch.Tensor) -> torch.Tensor:
@@ -1043,6 +1052,7 @@ class GRPOTrainer(Trainer):
         attention_mask = inputs_features["attention_mask"]
         mm_token_type_ids = inputs_features["mm_token_type_ids"]
         pixel_values = inputs_features["pixel_values"]
+        print(f"pixel_values shape: {pixel_values.shape}")
         image_grid_thw = inputs_features["image_grid_thw"]
 
         if pixel_values is None:
@@ -1197,6 +1207,7 @@ class GRPOTrainer(Trainer):
             "mask_log_probs": mask_log_probs,
             "old_per_token_logps": None,
             "ref_per_token_logps": None,
+            "completions_text": completions_text,
         }
 
     def _generate_and_score_completions(
