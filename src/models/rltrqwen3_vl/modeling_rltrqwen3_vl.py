@@ -34,6 +34,8 @@ class BaseModelOutputWithDeepstackFeatures(BaseModelOutputWithPooling):
     """
 
     deepstack_features: list[torch.FloatTensor] | None = None
+    visonzip_attn_mean: torch.FloatTensor | None = None
+    visionzip_attn_key: torch.FloatTensor | None = None
 
 
 class RLTRQwen3VLVisionMLP(nn.Module):
@@ -179,6 +181,7 @@ class RLTRQwen3VLVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        visionzip_add_out: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
@@ -239,7 +242,42 @@ class RLTRQwen3VLVisionAttention(nn.Module):
 
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         attn_output = self.proj(attn_output)
-        return attn_output
+        if not visionzip_add_out:
+            return attn_output
+        else:
+            with torch.no_grad():
+                seq_length = hidden_states.shape[0]
+                query_states, key_states, value_states = (
+                    self.qkv(hidden_states)
+                    .reshape(seq_length, 3, self.num_heads, -1)
+                    .permute(1, 0, 2, 3)
+                    .unbind(0)
+                )
+                cos, sin = position_embeddings
+                query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+
+                # [T, H, D] -> [H, T, D]
+                query_states = query_states.permute(1, 0, 2).contiguous()
+                key_states = key_states.permute(1, 0, 2).contiguous()
+
+                scores = torch.matmul(query_states, key_states.transpose(-1, -2)) * self.scaling
+
+                block_mask = torch.full(
+                    (seq_length, seq_length),
+                    torch.finfo(scores.dtype).min,
+                    device=scores.device,
+                    dtype=scores.dtype,
+                )
+                for i in range(1, len(cu_seqlens)):
+                    s = int(cu_seqlens[i - 1].item())
+                    e = int(cu_seqlens[i].item())
+                    block_mask[s:e, s:e] = 0
+
+                scores = scores + block_mask[None, :, :]
+                attn_probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(query_states.dtype)
+
+            return attn_output, attn_probs, key_states
+
 
 
 class RLTRQwen3VLVisionBlock(GradientCheckpointingLayer):
@@ -257,6 +295,7 @@ class RLTRQwen3VLVisionBlock(GradientCheckpointingLayer):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        visionzip_add_out: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -265,16 +304,29 @@ class RLTRQwen3VLVisionBlock(GradientCheckpointingLayer):
         rotary_pos_emb (`torch.Tensor`, *optional*):
             Precomputed rotary positional embeddings applied to the vision attention query/key states.
         """
-        hidden_states = hidden_states + self.attn(
-            self.norm1(hidden_states),
-            cu_seqlens=cu_seqlens,
-            rotary_pos_emb=rotary_pos_emb,
-            position_embeddings=position_embeddings,
-            **kwargs,
-        )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-        return hidden_states
-
+        if not visionzip_add_out:
+            attn_output = self.attn(
+                self.norm1(hidden_states),
+                cu_seqlens=cu_seqlens,
+                rotary_pos_emb=rotary_pos_emb,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+            hidden_states = hidden_states + attn_output
+            hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+            return hidden_states, None, None
+        else:
+            attn_output, attn_probs, attn_key = self.attn(
+                self.norm1(hidden_states),
+                cu_seqlens=cu_seqlens,
+                rotary_pos_emb=rotary_pos_emb,
+                position_embeddings=position_embeddings,
+                visionzip_add_out=visionzip_add_out,
+                **kwargs,
+            )
+            hidden_states = hidden_states + attn_output
+            hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+            return hidden_states, attn_probs, attn_key
 
 class RLTRQwen3VLTextRotaryEmbedding(nn.Module):
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
@@ -745,7 +797,7 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     def forward(
-        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, visionzip_add_out: bool = False, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithDeepstackFeatures:
         """
         Args:
@@ -780,14 +832,32 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
         )
         cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
 
+        last_attn_probs = None
+        last_attn_key = None
+        len_blocks = len(self.blocks)
+
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(
-                hidden_states,
-                cu_seqlens=cu_seqlens,
-                position_embeddings=position_embeddings,
-                **kwargs,
-            )
+            if not visionzip_add_out:
+                hidden_states, _, _ = blk(
+                    hidden_states,
+                    cu_seqlens=cu_seqlens,
+                    position_embeddings=position_embeddings,
+                    **kwargs,
+                )
+            else:
+                return_logits = layer_num == len_blocks - 1
+                hidden_states, attn_probs, attn_key = blk(
+                    hidden_states,
+                    cu_seqlens=cu_seqlens,
+                    position_embeddings=position_embeddings,
+                    visionzip_add_out=visionzip_add_out and return_logits,
+                    **kwargs,
+                )
+                if return_logits:
+                    last_attn_probs = attn_probs
+                    last_attn_key = attn_key
+
             if layer_num in self.deepstack_visual_indexes:
                 deepstack_feature = self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_num)](
                     hidden_states
@@ -795,12 +865,45 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
                 deepstack_feature_lists.append(deepstack_feature)
 
         merged_hidden_states = self.merger(hidden_states)
-        self.vision_mask = [None]*9
+        # self.vision_mask = [None]*9 什么清朝遗孤？？？
+
+        if last_attn_probs is not None and last_attn_key is not None:
+            with torch.no_grad():
+                spatial_merge_unit = self.spatial_merge_unit
+                attn_mean = last_attn_probs.mean(dim=0).sum(dim=0)
+
+                if attn_mean.shape[0] % spatial_merge_unit == 0:
+                    attn_mean = attn_mean.view(
+                        attn_mean.shape[0] // spatial_merge_unit,
+                        spatial_merge_unit,
+                    ).mean(dim=-1)
+
+                # [H, raw_T, D] -> [1, merged_T, D]
+                if last_attn_key.shape[1] % spatial_merge_unit == 0:
+                    attn_key = (
+                        last_attn_key
+                        .view(
+                            last_attn_key.shape[0],
+                            last_attn_key.shape[1] // spatial_merge_unit,
+                            spatial_merge_unit,
+                            last_attn_key.shape[-1],
+                        )
+                        .mean(dim=2)
+                        .mean(dim=0)
+                        .unsqueeze(0)
+                    )
+                else:
+                    attn_key = last_attn_key.mean(dim=0).unsqueeze(0)
+                
+                last_attn_mean = attn_mean
+                last_attn_key = attn_key
 
         return BaseModelOutputWithDeepstackFeatures(
             last_hidden_state=hidden_states,
             pooler_output=merged_hidden_states,
             deepstack_features=deepstack_feature_lists,
+            visonzip_attn_mean=last_attn_mean if visionzip_add_out else None,
+            visionzip_attn_key=last_attn_key if visionzip_add_out else None,
         )
 
 
@@ -1218,6 +1321,24 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
         adaptor_delta = self.pruning_adaptor(inputs_embeds, image_token_bool)
         return adaptor_delta, num_vis_per_sample, image_token_bool
 
+    def compute_visionzip_logits(
+        self,
+        pixel_values: torch.FloatTensor,
+        image_grid_thw: torch.LongTensor | None = None,
+    ) -> torch.Tensor:
+        noise_scale = 0.05
+        noise_type = "gumbel"
+        noise_seed = 12345
+        with torch.no_grad():
+            image_outputs: BaseModelOutputWithDeepstackFeatures = self.get_image_features(
+                pixel_values, image_grid_thw, return_dict=True, visionzip_add_out=True,
+            )
+            
+
+            
+
+
+
     def get_input_embeddings(self):
         return self.language_model.get_input_embeddings()
 
@@ -1398,6 +1519,7 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
         self,
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor | None = None,
+        visionzip_add_out: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithDeepstackFeatures:
         r"""
@@ -1408,7 +1530,7 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
         """
         pixel_values = pixel_values.type(self.visual.dtype)
         vision_output: BaseModelOutputWithDeepstackFeatures = self.visual(
-            pixel_values, grid_thw=image_grid_thw, return_dict=True, **kwargs
+            pixel_values, grid_thw=image_grid_thw, return_dict=True, visionzip_add_out=visionzip_add_out, **kwargs
         )
         image_embeds = vision_output.pooler_output
         split_sizes = (image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
@@ -1561,7 +1683,9 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
                 delta_splits = torch.split(adaptor_delta_full, num_vis_full)
                 adaptor_delta_u = torch.cat([delta_splits[j] for j in range(0, input_ids.size(0), 1)])
                 num_vis_u = [num_vis_full[j] for j in range(0, input_ids.size(0), 1)]
-                visionzip_logits = torch.zeros_like(adaptor_delta_u)
+                visionzip_logits = self.compute_visionzip_logits(
+                    input_ids, pixel_values, image_grid_thw
+                )
 
                 visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
                 mask_log_probs = torch.zeros(input_ids.size(0), device=adaptor_delta_u.device, dtype=adaptor_delta_u.dtype)

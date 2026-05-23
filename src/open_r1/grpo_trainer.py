@@ -778,7 +778,13 @@ class GRPOTrainer(Trainer):
         delta_splits = torch.split(adaptor_delta_full, num_vis_full)
         adaptor_delta_u = torch.cat([delta_splits[j] for j in range(0, b, g)])
         num_vis_u = [num_vis_full[j] for j in range(0, b, g)]
-        visionzip_logits = torch.zeros_like(adaptor_delta_u)
+        
+        pixel_values_u = torch.split(pixel_values, [i*4 for i in num_vis_full])
+        pixel_values_u = torch.cat([pixel_values_u[j] for j in range(0, b, g)])
+        image_grid_thw_u = torch.stack([image_grid_thw[j] for j in range(0, b, g)], dim=0)
+        visionzip_logits = vl_core.compute_visionzip_logits(
+            pixel_values_u, image_grid_thw_u
+        )
 
         visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
         mask_log_probs = torch.zeros(b, device=device, dtype=adaptor_delta_u.dtype)
