@@ -13,13 +13,14 @@ import datasets
 from PIL import Image as PILImage
 import torch
 import torch.utils.data
+import torch.nn.functional as F
 import transformers
 from accelerate.utils import broadcast_object_list, gather, gather_object, is_peft_model, set_seed
 from datasets import Dataset, IterableDataset
 from packaging import version
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.utils.data import DataLoader, Sampler
+from torch.utils.data import DataLoader, Sampler, SequentialSampler
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
@@ -170,17 +171,6 @@ class RepeatSampler(Sampler):
 
 # torch.nanstd doesn't exist, so we define it here
 def nanstd(tensor: torch.Tensor) -> torch.Tensor:
-    """
-    Compute the standard deviation of a tensor, ignoring NaNs. This function only supports 1D tensors.
-
-    Args:
-        tensor (`torch.Tensor`):
-            Input tensor of shape `(N,)`.
-
-    Returns:
-        `torch.Tensor`:
-            Standard deviation of the tensor, ignoring NaNs.
-    """
     variance = torch.nanmean((tensor - torch.nanmean(tensor, keepdim=True)) ** 2)  # Compute variance ignoring NaNs
     count = torch.sum(~torch.isnan(tensor))  # Count of non-NaN values
     variance *= count / (count - 1)  # Bessel's correction
@@ -190,22 +180,6 @@ def nanstd(tensor: torch.Tensor) -> torch.Tensor:
 def split_tensor_dict(
     tensor_dict: dict[str, Optional[torch.Tensor]], num_chunks: int
 ) -> list[dict[str, Optional[torch.Tensor]]]:
-    """
-    Splits a dictionary of tensors along the first dimension into `num_chunks` equal parts.
-
-    Example:
-    ```python
-    >>> x = torch.arange(12).reshape(6, 2)
-    >>> y = torch.arange(6).reshape(6, 1)
-    >>> tensor_dict = {"x": x, "y": y}
-    >>> split_tensor_dict(tensor_dict, 3)
-    [
-        {"x": tensor([[0, 1], [2, 3]]), "y": tensor([[0], [1]])},
-        {"x": tensor([[4, 5], [6, 7]]), "y": tensor([[2], [3]])},
-        {"x": tensor([[ 8,  9], [10, 11]]), "y": tensor([[4], [5]])}
-    ]
-    ```
-    """
     first_tensor = next(tensor for tensor in tensor_dict.values() if tensor is not None)
     chunk_size = first_tensor.shape[0] // num_chunks
     return [
@@ -218,23 +192,6 @@ def split_tensor_dict(
 
 
 def shuffle_tensor_dict(tensor_dict: dict[str, Optional[torch.Tensor]]) -> dict[str, Optional[torch.Tensor]]:
-    """
-    Shuffles a dictionary of tensors along the first dimension in unison.
-
-    Example:
-    ```python
-    >>> x = torch.arange(6).reshape(3, 2)
-    >>> y = torch.arange(3).reshape(3, 1)
-    >>> tensor_dict = {"x": x, "y": y}
-    >>> shuffle_tensor_dict(tensor_dict)
-    {'x': tensor([[2, 3],
-                    [0, 1],
-                    [4, 5]]),
-        'y': tensor([[1],
-                    [0],
-                    [2]])}
-    ```
-    """
     first_tensor = next(tensor for tensor in tensor_dict.values() if tensor is not None)
     batch_size = first_tensor.shape[0]
     permutation = torch.randperm(batch_size)
@@ -251,30 +208,12 @@ def shuffle_tensor_dict(tensor_dict: dict[str, Optional[torch.Tensor]]) -> dict[
 
 
 def nanmin(tensor: torch.Tensor) -> torch.Tensor:
-    """
-    Compute the minimum value of a tensor, ignoring NaNs. This function only supports 1D tensors.
-
-    Args:
-        tensor (`torch.Tensor`): Input tensor of shape `(N,)`.
-
-    Returns:
-        `torch.Tensor`: Minimum value of the tensor, ignoring NaNs. Returns NaN if all values are NaN.
-    """
     if torch.isnan(tensor).all():
         return torch.tensor(float("nan"), dtype=tensor.dtype, device=tensor.device)
     return torch.min(tensor[~torch.isnan(tensor)])
 
 
 def nanmax(tensor: torch.Tensor) -> torch.Tensor:
-    """
-    Compute the maximum value of a tensor, ignoring NaNs. This function only supports 1D tensors.
-
-    Args:
-        tensor (`torch.Tensor`): Input tensor of shape `(N,)`.
-
-    Returns:
-        `torch.Tensor`: Maximum value of the tensor, ignoring NaNs. Returns NaN if all values are NaN.
-    """
     if torch.isnan(tensor).all():
         return torch.tensor(float("nan"), dtype=tensor.dtype, device=tensor.device)
     return torch.max(tensor[~torch.isnan(tensor)])
@@ -286,103 +225,6 @@ def identity(x):
 
 
 class GRPOTrainer(Trainer):
-    """
-    Trainer for the Group Relative Policy Optimization (GRPO) method. This algorithm was initially proposed in the
-    paper [DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language
-    Models](https://huggingface.co/papers/2402.03300).
-
-    Example:
-
-    ```python
-    from datasets import load_dataset
-    from trl import GRPOTrainer
-
-    dataset = load_dataset("trl-lib/tldr", split="train")
-
-
-    def reward_func(completions, **kwargs):
-        # Dummy reward function that rewards completions with more unique letters.
-        return [float(len(set(completion))) for completion in completions]
-
-
-    trainer = GRPOTrainer(
-        model="Qwen/Qwen2-0.5B-Instruct",
-        reward_funcs=reward_func,
-        train_dataset=dataset,
-    )
-
-    trainer.train()
-    ```
-
-    Args:
-        model (`Union[str, PreTrainedModel]`):
-            Model to be trained. Can be either:
-
-            - A string, being the *model id* of a pretrained model hosted inside a model repo on huggingface.co, or a
-              path to a *directory* containing model weights saved using
-              [`~transformers.PreTrainedModel.save_pretrained`], e.g., `'./my_model_directory/'`. The model is loaded
-              using [`~transformers.AutoModelForCausalLM.from_pretrained`] with the keyword arguments in
-              `args.model_init_kwargs`.
-            - A [`~transformers.PreTrainedModel`] object. Only causal language models are supported.
-        reward_funcs (`Union[RewardFunc, list[RewardFunc]]`):
-            Reward functions to be used for computing the rewards. To compute the rewards, we call all the reward
-            functions with the prompts and completions and sum the rewards. Can be either:
-
-            - A single reward function, such as:
-                - A string: The *model ID* of a pretrained model hosted inside a model repo on huggingface.co, or a
-                path to a *directory* containing model weights saved using
-                [`~transformers.PreTrainedModel.save_pretrained`], e.g., `'./my_model_directory/'`. The model is loaded
-                using [`~transformers.AutoModelForSequenceClassification.from_pretrained`] with `num_labels=1` and the
-                keyword arguments in `args.model_init_kwargs`.
-                - A [`~transformers.PreTrainedModel`] object: Only sequence classification models are supported.
-                - A custom reward function: The function is provided with the prompts and the generated completions,
-                  plus any additional columns in the dataset. It should return a list of rewards. Custom reward
-                  functions can also return None when the reward is not applicable to those samples. This is useful for
-                  multi-task training where different reward functions apply to different types of samples. When a
-                  reward function returns None for a sample, that reward function is excluded from the reward
-                  calculation for that sample. For more details, see [Using a custom reward
-                  function](#using-a-custom-reward-function).
-            - A list of reward functions, where each item can independently be any of the above types. Mixing different
-            types within the list (e.g., a string model ID and a custom reward function) is allowed.
-        args ([`GRPOConfig`], *optional*, defaults to `None`):
-            Configuration for this trainer. If `None`, a default configuration is used.
-        train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
-            Dataset to use for training. It must include a column `"prompt"`. Any additional columns in the dataset is
-            ignored. The format of the samples can be either:
-
-            - [Standard](dataset_formats#standard): Each sample contains plain text.
-            - [Conversational](dataset_formats#conversational): Each sample contains structured messages (e.g., role
-              and content).
-        eval_dataset ([`~datasets.Dataset`], [`~datasets.IterableDataset`] or `dict[str, Union[Dataset, IterableDataset]]`):
-            Dataset to use for evaluation. It must meet the same requirements as `train_dataset`.
-        processing_class ([`~transformers.PreTrainedTokenizerBase`], *optional*, defaults to `None`):
-            Processing class used to process the data. The padding side must be set to "left". If `None`, the
-            processing class is loaded from the model's name with [`~transformers.AutoTokenizer.from_pretrained`]. A
-            padding token, `processing_class.pad_token`, must be set. If the processing class has not set a padding
-            token, `processing_class.eos_token` will be used as the default.
-        reward_processing_classes (`Union[PreTrainedTokenizerBase, list[PreTrainedTokenizerBase]]`, *optional*, defaults to `None`):
-            Processing classes corresponding to the reward functions specified in `reward_funcs`. Can be either:
-
-            - A single processing class: Used when `reward_funcs` contains only one reward function.
-            - A list of processing classes: Must match the order and length of the reward functions in `reward_funcs`.
-            If set to `None`, or if an element of the list corresponding to a [`~transformers.PreTrainedModel`] is
-            `None`, the tokenizer for the model is automatically loaded using
-            [`~transformers.AutoTokenizer.from_pretrained`]. For elements in `reward_funcs` that are custom reward
-            functions (not [`~transformers.PreTrainedModel`]), the corresponding entries in `reward_processing_classes`
-            are ignored.
-        callbacks (list of [`~transformers.TrainerCallback`], *optional*, defaults to `None`):
-            List of callbacks to customize the training loop. Will add those to the list of default callbacks detailed
-            in [here](https://huggingface.co/docs/transformers/main_classes/callback).
-
-            If you want to remove one of the default callbacks used, use the [`~transformers.Trainer.remove_callback`]
-            method.
-        optimizers (`tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]`, *optional*, defaults to `(None, None)`):
-            A tuple containing the optimizer and the scheduler to use. Will default to an instance of [`AdamW`] on your
-            model and a scheduler given by [`get_linear_schedule_with_warmup`] controlled by `args`.
-        peft_config ([`~peft.PeftConfig`], *optional*, defaults to `None`):
-            PEFT configuration used to wrap the model. If `None`, the model is not wrapped.
-    """
-
     _tag_names = ["trl", "grpo"]
 
     def __init__(
@@ -396,55 +238,17 @@ class GRPOTrainer(Trainer):
         reward_processing_classes: Optional[Union[PreTrainedTokenizerBase, list[PreTrainedTokenizerBase]]] = None,
         callbacks: Optional[list[TrainerCallback]] = None,
         optimizers: tuple[Optional[torch.optim.Optimizer], Optional[torch.optim.lr_scheduler.LambdaLR]] = (None, None),
-        peft_config: Optional["PeftConfig"] = None,
     ):
-        # Args
-        if args is None:
-            model_name = model if isinstance(model, str) else model.config._name_or_path
-            model_name = model_name.split("/")[-1]
-            args = GRPOConfig(f"{model_name}-GRPO")
-
         # Models
         # Trained model
         model_init_kwargs = args.model_init_kwargs or {}
-        if isinstance(model, str):
-            model_id = model
-            torch_dtype = model_init_kwargs.get("torch_dtype")
-            if isinstance(torch_dtype, torch.dtype) or torch_dtype == "auto" or torch_dtype is None:
-                pass  # torch_dtype is already a torch.dtype or "auto" or None
-            elif isinstance(torch_dtype, str):  # it's a str, but not "auto"
-                torch_dtype = getattr(torch, torch_dtype)
-                model_init_kwargs["torch_dtype"] = torch_dtype
-            else:
-                raise ValueError(
-                    "Invalid `torch_dtype` passed to `GRPOConfig`. Expected either 'auto' or a string representing "
-                    f"a `torch.dtype` (e.g., 'float32'), but got {torch_dtype}."
-                )
-            # Disable caching if gradient checkpointing is enabled (not supported)
-            model_init_kwargs["use_cache"] = (
-                False if args.gradient_checkpointing else model_init_kwargs.get("use_cache")
-            )
-            model = AutoModelForCausalLM.from_pretrained(model, **model_init_kwargs)
-        else:
-            model_id = model.config._name_or_path
-            if args.model_init_kwargs is not None:
-                raise ValueError(
-                    "You passed `model_init_kwargs` to the `GRPOConfig`, but your model is already instantiated. "
-                    "This argument can only be used when the `model` argument is a string."
-                )
-
-        if peft_config is not None:
-            if not is_peft_available():
-                raise ImportError("PEFT is required to use `peft_config`. Run `pip install peft`.")
-            model = get_peft_model(model, peft_config)
+        model_id = model.config._name_or_path
 
         # Enable gradient checkpointing if requested
         if args.gradient_checkpointing:
             model = self._enable_gradient_checkpointing(model, args)
 
         # Processing class
-        if processing_class is None:
-            processing_class = AutoTokenizer.from_pretrained(model.config._name_or_path, padding_side="left")
         if processing_class.tokenizer.pad_token is None:
             processing_class.tokenizer.pad_token = processing_class.tokenizer.eos_token
 
@@ -453,14 +257,7 @@ class GRPOTrainer(Trainer):
             reward_funcs = [reward_funcs]
         self.reward_func_names = []
         for i, reward_func in enumerate(reward_funcs):
-            if isinstance(reward_func, str):
-                reward_funcs[i] = AutoModelForSequenceClassification.from_pretrained(
-                    reward_func, num_labels=1, **model_init_kwargs
-                )
-            if isinstance(reward_funcs[i], nn.Module):  # Use Module over PretrainedModel for compat w/ compiled models
-                self.reward_func_names.append(reward_funcs[i].config._name_or_path.split("/")[-1])
-            else:
-                self.reward_func_names.append(reward_funcs[i].__name__)
+            self.reward_func_names.append(reward_funcs[i].__name__)
         self.reward_funcs = reward_funcs
 
         # Reward weights
@@ -474,27 +271,6 @@ class GRPOTrainer(Trainer):
         else:
             self.reward_weights = torch.ones(len(reward_funcs), dtype=torch.float32)
 
-        # Reward processing class
-        if reward_processing_classes is None:
-            reward_processing_classes = [None] * len(reward_funcs)
-        elif not isinstance(reward_processing_classes, list):
-            reward_processing_classes = [reward_processing_classes]
-        else:
-            if len(reward_processing_classes) != len(reward_funcs):
-                raise ValueError("The number of reward processing classes must match the number of reward functions.")
-
-        for i, (reward_processing_class, reward_func) in enumerate(zip(reward_processing_classes, reward_funcs)):
-            if isinstance(reward_func, PreTrainedModel):
-                if reward_processing_class is None:
-                    reward_processing_class = AutoTokenizer.from_pretrained(reward_func.config._name_or_path)
-                if reward_processing_class.pad_token_id is None:
-                    reward_processing_class.pad_token = reward_processing_class.eos_token
-                # The reward model computes the reward for the latest non-padded token in the input sequence.
-                # So it's important to set the pad token ID to the padding token ID of the processing class.
-                reward_func.config.pad_token_id = reward_processing_class.pad_token_id
-                reward_processing_classes[i] = reward_processing_class
-        self.reward_processing_classes = reward_processing_classes
-
         # Training arguments
         self.max_prompt_length = args.max_prompt_length
         self.max_completion_length = args.max_completion_length  # = |o_i| in the GRPO paper
@@ -504,14 +280,14 @@ class GRPOTrainer(Trainer):
         self.top_k = args.top_k
         self.min_p = args.min_p
         self.repetition_penalty = args.repetition_penalty
-        self.use_vllm = args.use_vllm
-        self.vllm_mode = args.vllm_mode
-        self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
-        self.vllm_tensor_parallel_size = args.vllm_tensor_parallel_size  # only applies to colocation mode
         self.use_liger_loss = args.use_liger_loss
         self.loss_type = args.loss_type
         self.scale_rewards = args.scale_rewards
         self.mask_truncated_completions = args.mask_truncated_completions
+        self.use_vllm = args.use_vllm
+        self.vllm_mode = args.vllm_mode
+        self.vllm_gpu_memory_utilization = args.vllm_gpu_memory_utilization  # only applies to colocation mode
+        self.vllm_tensor_parallel_size = args.vllm_tensor_parallel_size  # only applies to colocation mode
 
         # Datasets
         self.shuffle_dataset = args.shuffle_dataset
@@ -551,41 +327,12 @@ class GRPOTrainer(Trainer):
 
         # Reference model
         self.beta = args.beta
-        if self.beta == 0.0:
-            # If beta is 0.0, the reference model is not needed
-            self.ref_model = None
-        elif is_peft_model(model):
-            # If PEFT is used, the reference model is not needed since the adapter can be disabled
-            # to revert to the initial model.
-            self.ref_model = None
-        else:
-            # For deepspeed, fsdp or non-distributed models, create a reference model from scratch
-            self.ref_model = AutoModelForCausalLM.from_pretrained(model_id, **model_init_kwargs)
+        # RLTR no need ref_model
+        self.ref_model = None
 
         # Disable dropout in the models
         if args.disable_dropout:
             disable_dropout_in_model(model)
-            if self.ref_model is not None:
-                disable_dropout_in_model(self.ref_model)
-
-        # Liger loss
-        if self.use_liger_loss:
-            if not is_liger_kernel_available():
-                raise ImportError(
-                    "Liger is required to use `liger_loss` as the GRPO loss. Run `pip install liger-kernel`."
-                )
-            # redirect the model.module forward to the model forward to ensure pre-forward hooks are called
-            self._forward_redirection = _ForwardRedirection()
-
-            self.liger_grpo_loss = LigerFusedLinearGRPOLoss(
-                beta=self.beta,
-                epsilon_low=self.epsilon_low,
-                epsilon_high=self.epsilon_high,
-                temperature=self.temperature,
-                use_ref_model=self.beta != 0.0,
-                loss_type=self.loss_type,
-                max_completion_length=self.max_completion_length,
-            )
 
         # Initialize the metrics
         self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
@@ -608,81 +355,29 @@ class GRPOTrainer(Trainer):
         # it's safer to set it in all cases.
         set_seed(args.seed, device_specific=True)
 
-        if self.use_vllm:
-            if not is_vllm_available():
-                raise ImportError(
-                    "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
-                    "`pip install vllm` to use it."
-                )
+        if not is_vllm_available():
+            raise ImportError(
+                "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
+                "`pip install vllm` to use it."
+            )
 
-            if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                if args.vllm_server_base_url is not None:
-                    base_url = args.vllm_server_base_url
-                else:
-                    base_url = f"http://{args.vllm_server_host}:{args.vllm_server_port}"
-                self.vllm_client = VLLMClient(base_url=base_url, connection_timeout=args.vllm_server_timeout)
-                self.vllm_client.init_communicator()
-
-            elif self.vllm_mode == "colocate":
-                # Make sure vllm_tensor_parallel_size group size evenly divides the world size - each group should have
-                # the same number of ranks
-                if not self.accelerator.num_processes % self.vllm_tensor_parallel_size == 0:
-                    raise ValueError(
-                        f"vllm_tensor_parallel_size ({self.vllm_tensor_parallel_size}) must divide world size "
-                        f"({self.accelerator.num_processes}) evenly."
-                    )
-
-                if self.vllm_tensor_parallel_size > 1:
-                    # Create subgroups of ranks for TP, each group with `vllm_tensor_parallel_size` ranks.
-                    # For example, if world_size=8 and vllm_tensor_parallel_size=2 → groups: [0,1], [2,3], [4,5], [6,7]
-                    self.tp_group, _ = torch.distributed.new_subgroups_by_enumeration(
-                        [
-                            list(range(i * self.vllm_tensor_parallel_size, (i + 1) * self.vllm_tensor_parallel_size))
-                            for i in range(self.accelerator.num_processes // self.vllm_tensor_parallel_size)
-                        ]
-                    )
-
-                self.llm = LLM(
-                    model=model.name_or_path,
-                    tensor_parallel_size=args.vllm_tensor_parallel_size,
-                    gpu_memory_utilization=self.vllm_gpu_memory_utilization,
-                    max_num_seqs=self.args.per_device_train_batch_size
-                    * self.vllm_tensor_parallel_size
-                    * self.args.gradient_accumulation_steps,
-                    max_model_len=self.max_prompt_length + self.max_completion_length,
-                    distributed_executor_backend="external_launcher",
-                    # Feed identical seed for tp groups to ensure sampling results are the same across workers
-                    seed=self.accelerator.process_index // self.vllm_tensor_parallel_size,
-                    # Latest vLLM v1 memory profiler is misled by the high default value (i.e., 32768) - thinking there's not enough memory
-                    max_num_batched_tokens=4096,
-                )
-
-            # vLLM specific sampling arguments
-            # self.guided_decoding_regex = args.vllm_guided_decoding_regex
-
-            self._last_loaded_step = -1  # tag to avoid useless loading during grad accumulation
-
-            # When using vLLM, the main process is responsible for loading the model weights. This can cause process
-            # desynchronization and seems to lead to DeepSpeed hanging during initialization. To prevent this, we
-            # synchronize all processes after vLLM has been fully initialized.
-            self.accelerator.wait_for_everyone()
-        else:
-            generation_kwargs = {
-                "max_new_tokens": self.max_completion_length,
-                "do_sample": True,
-                "pad_token_id": processing_class.tokenizer.pad_token_id,
-                "bos_token_id": processing_class.tokenizer.bos_token_id,
-                "eos_token_id": processing_class.tokenizer.eos_token_id,
-                "temperature": self.temperature,
-                "top_p": self.top_p,
-                "top_k": self.top_k,
-                "min_p": self.min_p,
-                "repetition_penalty": self.repetition_penalty,
-                "cache_implementation": args.cache_implementation,
-            }
-            if args.generation_kwargs is not None:
-                generation_kwargs.update(args.generation_kwargs)
-            self.generation_config = GenerationConfig(**generation_kwargs)
+        # RLTR模型本地部署
+        generation_kwargs = {
+            "max_new_tokens": self.max_completion_length,
+            "do_sample": True,
+            "pad_token_id": processing_class.tokenizer.pad_token_id,
+            "bos_token_id": processing_class.tokenizer.bos_token_id,
+            "eos_token_id": processing_class.tokenizer.eos_token_id,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "repetition_penalty": self.repetition_penalty,
+            "cache_implementation": args.cache_implementation,
+        }
+        if args.generation_kwargs is not None:
+            generation_kwargs.update(args.generation_kwargs)
+        self.generation_config = GenerationConfig(**generation_kwargs)
 
         # Gradient accumulation requires scaled loss. Normally, loss scaling in the parent class depends on whether the
         # model accepts loss-related kwargs. Since we compute our own loss, this check is irrelevant. We set
@@ -709,34 +404,13 @@ class GRPOTrainer(Trainer):
             for pn, pv in um0.named_parameters():
                 pv.requires_grad = "pruning_adaptor" in pn
 
-        if self.ref_model is not None:
-            if self.is_deepspeed_enabled:
-                self.ref_model = prepare_deepspeed(self.ref_model, self.accelerator)
-            elif self.is_fsdp_enabled:
-                self.ref_model = prepare_fsdp(self.ref_model, self.accelerator)
-            else:
-                self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
-
-        if args.sync_ref_model:
-            self.add_callback(SyncRefModelCallback(ref_model=self.ref_model, accelerator=self.accelerator))
-
-        for i, reward_func in enumerate(self.reward_funcs):
-            if isinstance(reward_func, PreTrainedModel):
-                if self.is_deepspeed_enabled:
-                    self.reward_funcs[i] = prepare_deepspeed(reward_func, self.accelerator)
-                else:
-                    # set device placement to True to make `prepare_model` move `reward_func` to device when using fsdp
-                    self.reward_funcs[i] = self.accelerator.prepare_model(
-                        reward_func, evaluation_mode=True, device_placement=True
-                    )
-
     def _set_signature_columns_if_needed(self):
         # If `self.args.remove_unused_columns` is True, non-signature columns are removed.
         # By default, this method sets `self._signature_columns` to the model's expected inputs.
         # In GRPOTrainer, we preprocess data, so using the model's signature columns doesn't work.
         # Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
-            self._signature_columns = ["prompts", "answer", "segmentation", "bbox"]
+            self._signature_columns = ["prompts", "answer", "segmentation", "bbox", "image"]
 
     # This method overrides `Trainer.get_train_dataloader` to support our custom batching strategy.
     # Instead of returning a standard per-step batch (i.e., `per_device_batch_size), our dataloader loads an
@@ -818,33 +492,27 @@ class GRPOTrainer(Trainer):
         )
 
     def _get_eval_sampler(self, eval_dataset) -> Sampler:
-        # See _get_train_sampler for an explanation of the sampler.
-        return RepeatSampler(
-            data_source=eval_dataset,
-            mini_repeat_count=self.num_generations,
-            seed=self.args.seed,
+        # 使用顺序采样器
+        return SequentialSampler(
+            data_source=eval_dataset
         )
 
     def _enable_gradient_checkpointing(self, model: PreTrainedModel, args: GRPOConfig) -> PreTrainedModel:
         """Enables gradient checkpointing for the model."""
         # Ensure use_cache is disabled
         model.config.use_cache = False
-
         # Enable gradient checkpointing on the base model for PEFT
         if is_peft_model(model):
             model.base_model.gradient_checkpointing_enable()
         # Enable gradient checkpointing for non-PEFT models
         else:
             model.gradient_checkpointing_enable()
-
         gradient_checkpointing_kwargs = args.gradient_checkpointing_kwargs or {}
         use_reentrant = (
             "use_reentrant" not in gradient_checkpointing_kwargs or gradient_checkpointing_kwargs["use_reentrant"]
         )
-
         if use_reentrant:
             model.enable_input_require_grads()
-
         return model
 
     @profiling_decorator
@@ -879,33 +547,97 @@ class GRPOTrainer(Trainer):
             all_logps.append(logps)
         return torch.cat(all_logps, dim=0)
 
-    def _sync_fsdp_params_to_vllm(self, module: nn.Module, prefix: str = "", visited=None):
-        """Memory-efficient post-order traversal of FSDP modules to extract full parameters and sync with vLLM."""
-        if visited is None:
-            visited = set()
+    def _get_eval_inputs(
+            self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
+    ):
+        # ========== 1. 反序列化图像 + 清理空字段（保留原逻辑） ==========
+        for sample in inputs:
+            self._deserialize_messages_content_images_to_pil(sample["prompts"])
 
-        for child_name, child_module in module.named_children():
-            child_prefix = f"{prefix}.{child_name}" if prefix else child_name
-            self._sync_fsdp_params_to_vllm(
-                child_module, prefix=child_prefix, visited=visited
-            )  # recurse into the child
+        messages = [x["prompts"] for x in inputs]
+        for conv in messages:
+            for msg in conv:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("text") is None:
+                            part.pop("text", None)
+                        if part.get("image") is None:
+                            part.pop("image", None)
 
-        if isinstance(module, FSDP):
-            with FSDP.summon_full_params(module, recurse=False, writeback=False):
-                for param_name, param in module.named_parameters():
-                    full_name = f"{prefix}.{param_name}" if prefix else param_name
-                    for extra in ("_fsdp_wrapped_module.", "_checkpoint_wrapped_module."):
-                        full_name = full_name.replace(extra, "")
+        label_texts = [x["answer"] for x in inputs]
 
-                    if full_name in visited:
-                        continue  # skip FSDP subtrees already traversed
-                    visited.add(full_name)
+        # ========== 2. 生成每个样本的 prompt 文本（注意：循环里要用 item，不是 messages） ==========
+        prompt_texts = []
+        for item in messages:
+            p = self.processing_class.apply_chat_template(
+                item,                          # ← 原代码这里写成了 messages，是 bug
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            prompt_texts.append(p)
 
-                    if self.vllm_mode == "server" and self.accelerator.is_main_process:
-                        self.vllm_client.update_named_param(full_name, param.data)
-                    elif self.vllm_mode == "colocate":
-                        llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
-                        llm_model.load_weights([(full_name, param.data)])
+        # ========== 3. 单独 tokenize label，拿到每个样本的 label_len ==========
+        tokenizer = self.processing_class.tokenizer
+        label_ids_list = [
+            tokenizer(lt, add_special_tokens=False).input_ids for lt in label_texts
+        ]
+        label_lens = [len(ids) for ids in label_ids_list]
+
+        # ========== 4. 把 label 拼到 prompt 文本后面，整体过 processor ==========
+        full_texts = [p + l for p, l in zip(prompt_texts, label_texts)]
+
+        # 用 processor 直接处理拼接后的文本 + 图像
+        # 注意：apply_chat_template 只能处理 messages 结构，拼了 label 之后不再是 messages，
+        # 所以这里改成直接调 processor()，并手动传 images
+        # 从 messages 里抽图像（Qwen-VL 系列用 qwen_vl_utils.process_vision_info）
+        from qwen_vl_utils import process_vision_info
+        image_inputs, video_inputs = process_vision_info(messages)
+
+        inputs_features = self.processing_class(
+            text=full_texts,
+            images=image_inputs,
+            videos=video_inputs,
+            padding=True,
+            padding_side="left",
+            return_tensors="pt",
+        )
+
+        inputs_features = super()._prepare_inputs(inputs_features)
+
+        input_ids = inputs_features["input_ids"]
+        attention_mask = inputs_features["attention_mask"]
+        mm_token_type_ids = inputs_features.get("mm_token_type_ids")
+        pixel_values = inputs_features["pixel_values"]
+        image_grid_thw = inputs_features["image_grid_thw"]
+        # print(f"pixel_values shape: {pixel_values.shape}")
+
+        if pixel_values is None:
+            raise ValueError("剪枝 GRPO 需要 pixel_values（图像输入），请检查 processor / 模板。")
+
+        # ========== 5. 截断处理（注意：截断不能切到 label！） ==========
+        if self.max_prompt_length is not None:
+            # 原来直接 [:, -max_prompt_length:]，会把 label 也一起切掉
+            # 正确做法：保证 label 完整保留，只截 prompt 部分
+            max_total = self.max_prompt_length + max(label_lens)
+            if input_ids.shape[1] > max_total:
+                input_ids = input_ids[:, -max_total:]
+                attention_mask = attention_mask[:, -max_total:]
+                if mm_token_type_ids is not None:
+                    mm_token_type_ids = mm_token_type_ids[:, -max_total:]
+
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "mm_token_type_ids": mm_token_type_ids,
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+            "label_lens": label_lens,            # ← 关键：后面切 logits 要用
+            "label_ids_list": label_ids_list,    # ← 可选：算 NLL 或验证用
+        }
+
 
     @profiling_decorator
     def _prepare_inputs(
@@ -930,7 +662,7 @@ class GRPOTrainer(Trainer):
             self._pruning_retain_backward_graph = False
             # In evaluation, there is neither batch grouping for generation, nor multiple iterations, hence
             # local generation batch == local eval batch
-            inputs = self._generate_and_score_completions(generation_batch)
+            inputs = self._get_eval_inputs(generation_batch)
         return inputs
 
     @profiling_decorator
@@ -940,8 +672,8 @@ class GRPOTrainer(Trainer):
         solutions = [x["answer"] for x in inputs]
         rewards_per_func = torch.zeros(len(solutions), len(self.reward_funcs), device=device)
 
-        for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
-            zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names)
+        for i, (reward_func, reward_func_name) in enumerate(
+            zip(self.reward_funcs, self.reward_func_names)
         ):
             with profiling_context(self, reward_func_name):
                 output_reward_func = reward_func(
@@ -951,18 +683,6 @@ class GRPOTrainer(Trainer):
                 output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
 
                 rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
-
-        if torch.isnan(rewards_per_func).all(dim=1).any():
-            nan_row_idx = torch.isnan(rewards_per_func).all(dim=1).nonzero(as_tuple=True)[0][0]
-            prompts = [x.get("prompts") for x in inputs]
-            extra_kw = {k: [row.get(k) for row in inputs] for k in inputs[0].keys() if k != "prompts"}
-            row_reward_kwargs = {key: val[nan_row_idx] for key, val in extra_kw.items()}
-            row_reward_kwargs["prompt"] = prompts[nan_row_idx]
-            row_reward_kwargs["completion"] = completions_text[nan_row_idx]
-            warnings.warn(
-                f"All reward functions returned None for the following kwargs: {row_reward_kwargs}. "
-                "Please ensure that at least one reward function returns a valid reward."
-            )
 
         rewards_per_func = gather(rewards_per_func)
         return rewards_per_func
@@ -983,24 +703,6 @@ class GRPOTrainer(Trainer):
                 image.load()
                 return image
         return image_obj
-
-    def _normalize_vllm_multi_modal_data(self, multi_modal_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        normalized_multi_modal_data: list[dict[str, Any]] = []
-        for per_sample_mm_data in multi_modal_data:
-            if not isinstance(per_sample_mm_data, dict) or "image" not in per_sample_mm_data:
-                normalized_multi_modal_data.append(per_sample_mm_data)
-                continue
-
-            images = per_sample_mm_data["image"]
-            if isinstance(images, list):
-                normalized_images = [self._to_pil_image_for_vllm(img) for img in images]
-            else:
-                normalized_images = self._to_pil_image_for_vllm(images)
-
-            normalized_mm_data = dict(per_sample_mm_data)
-            normalized_mm_data["image"] = normalized_images
-            normalized_multi_modal_data.append(normalized_mm_data)
-        return normalized_multi_modal_data
 
     def _deserialize_messages_content_images_to_pil(self, messages: list[dict[str, Any]]) -> None:
         """Turn Dataset-serialized image payloads (e.g. {\"bytes\": ...}) into PIL.Image inside message parts."""
@@ -1052,7 +754,7 @@ class GRPOTrainer(Trainer):
         attention_mask = inputs_features["attention_mask"]
         mm_token_type_ids = inputs_features["mm_token_type_ids"]
         pixel_values = inputs_features["pixel_values"]
-        print(f"pixel_values shape: {pixel_values.shape}")
+        # print(f"pixel_values shape: {pixel_values.shape}")
         image_grid_thw = inputs_features["image_grid_thw"]
 
         if pixel_values is None:
@@ -1331,23 +1033,90 @@ class GRPOTrainer(Trainer):
         self._metrics[mode]["clip_ratio/region_mean"].append(gathered_clip_ratio.nanmean().item())
         return loss
 
+    @profiling_decorator
+    def get_eval_kl_loss(self, unwrapped_model: object, inputs: dict[str, Union[torch.Tensor, Any]]):
+        # ========== 1. 准备 batch 输入（含 label） ==========
+        eval_inputs = inputs.copy()  # 避免修改原输入
+        label_lens = eval_inputs.pop("label_lens")
+        label_ids_list = eval_inputs.pop("label_ids_list", None)
+
+        # 组装 forward kwargs
+        forward_kwargs = dict(
+            input_ids=eval_inputs["input_ids"],
+            attention_mask=eval_inputs["attention_mask"],
+            pixel_values=eval_inputs["pixel_values"],
+            image_grid_thw=eval_inputs["image_grid_thw"],
+        )
+        if eval_inputs.get("mm_token_type_ids") is not None:
+            forward_kwargs["mm_token_type_ids"] = eval_inputs["mm_token_type_ids"]
+
+        # ========== 2. 记录原始 keep_ratio，准备两次 forward ==========
+        ori_keep_ratio = unwrapped_model.model.keep_ratio
+
+        # ----- 第一次：剪枝模型（Q）-----
+        unwrapped_model.model.keep_ratio = ori_keep_ratio
+        out_q = unwrapped_model(**forward_kwargs)
+        logits_q = out_q.logits   # [B, seq_len, vocab]
+
+        # ----- 第二次：完整模型（P，参考分布）-----
+        unwrapped_model.model.keep_ratio = 1.0
+        out_p = unwrapped_model(**forward_kwargs)
+        logits_p = out_p.logits
+
+        # 恢复原始 keep_ratio，避免污染后续 step
+        unwrapped_model.model.keep_ratio = ori_keep_ratio
+
+        # ========== 3. 在 label 区间切片并算 KL ==========
+        B = logits_p.shape[0]
+        kl_per_sample = []
+
+        for i in range(B):
+            n = label_lens[i]
+            # left padding 下，label 在末尾，预测 label 的 logits 在 [-n-1 : -1]
+            lp = logits_p[i, -n - 1 : -1, :].float()
+            lq = logits_q[i, -n - 1 : -1, :].float()
+
+            log_p = F.log_softmax(lp, dim=-1)
+            log_q = F.log_softmax(lq, dim=-1)
+            p = log_p.exp()
+
+            # KL(P || Q) = Σ P * (log P - log Q)
+            kl_tokens = (p * (log_p - log_q)).sum(dim=-1)   # [n]
+            kl_per_sample.append(kl_tokens.mean())           # 每个样本 token 平均
+
+        # 释放显存
+        del logits_p, logits_q, out_p, out_q
+        torch.cuda.empty_cache()   # 把 caching allocator 的空闲块还给驱动
+        
+        # [B] -> 标量在外面由 .mean() 处理
+        loss = torch.stack(kl_per_sample)
+        return loss
+
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys: Optional[list[str]] = None):
+        unwrapped_model = self.accelerator.unwrap_model(model)
         inputs = self._prepare_inputs(inputs)
+
         with torch.no_grad():
             with self.compute_loss_context_manager():
-                loss = self.compute_loss(model, inputs)
+                loss = self.get_eval_kl_loss(unwrapped_model, inputs)
             loss = loss.mean().detach()
+
         return loss, None, None
 
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
         mode = "train" if self.model.training else "eval"
-        metrics = {key: sum(val) / len(val) for key, val in self._metrics[mode].items()}  # average the metrics
 
-        # This method can be called both in training and evaluation. When called in evaluation, the keys in `logs`
-        # start with "eval_". We need to add the prefix "eval_" to the keys in `metrics` to match the format.
+        # ========== eval 模式：只 log 传入的标准指标，跳过 train 的聚合逻辑 ==========
         if mode == "eval":
-            metrics = {f"eval_{key}": val for key, val in metrics.items()}
+            # logs 里已经是 {'eval_loss': ..., 'eval_runtime': ..., ...}
+            # 直接交给父类记录即可
+            super().log(logs, start_time)
+            # 清理 eval 侧可能残留的 _metrics（避免下次切到 train 时混入）
+            self._metrics[mode].clear()
+            return
 
+        # ========== train 模式：保持原有逻辑 ==========
+        metrics = {key: sum(val) / len(val) for key, val in self._metrics[mode].items()}
         logs = {**logs, **metrics}
         super().log(logs, start_time)
         self._metrics[mode].clear()
@@ -1362,10 +1131,8 @@ class GRPOTrainer(Trainer):
                     self.state.global_step,
                     self.num_completions_to_print,
                 )
-
             if self.args.report_to and "wandb" in self.args.report_to and wandb.run is not None:
                 import pandas as pd
-
                 table = {
                     "step": [str(self.state.global_step)] * len(self._textual_logs["prompt"]),
                     "prompt": self._textual_logs["prompt"],

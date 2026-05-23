@@ -5,7 +5,7 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "调试RLTR调试程序",
+            "name": "调试RLTR Eval程序",
             "type": "debugpy",
             "request": "launch",
             "program": "${file}",
@@ -13,11 +13,17 @@
                 "--model",
                 "rltrqwen3_vl",
                 "--model_args",
-                "pretrained=/home/jihuawei/storage/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO_lr1e-4_ep5_ratio0.2,attn_implementation=eager,max_pixels=1003520,min_pixels=14112",
+                "pretrained=/home/jihuawei/storage/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO_lr1e-4_ep5_ratio0.2,attn_implementation=eager,max_pixels=1003520,min_pixels=14112,ratio=0.88",
                 "--tasks",
                 "mme",
                 "--batch_size",
                 "1",
+                "--limit",
+                "8",
+                "--output_path",
+                "/home/jihuawei/storage/workspace/RLTR/eval/results/lmms-eval",
+                "--eval_name",
+                "ratio-0.2"
             ],
             "console": "integratedTerminal",
             "justMyCode": false
