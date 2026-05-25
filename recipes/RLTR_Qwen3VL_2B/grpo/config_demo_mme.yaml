@@ -1,9 +1,9 @@
 # Model arguments
-model_name_or_path: /home/jihuawei/storage/pretrained_weight/Qwen/Qwen3-VL-2B-Instruct
+model_name_or_path: /mnt/inaisfs/home/hbysci/sci_1/pretrained_weights/Qwen3-VL-2B-Instruct
 model_revision: main
 dtype: bfloat16
-# attn_implementation: flash_attention_2
-attn_implementation: eager
+attn_implementation: flash_attention_2
+# attn_implementation: eager
 # Qwen3-VL 视觉 token 剪枝。未设置 end 时为固定比例；设置 end 后每 epoch 跳固定步长：
 #   vision_token_keep_ratio > end → 从高往低；vision_token_keep_ratio < end → 从低往高；最后一个 epoch = end
 vision_token_keep_ratio: 0.2
@@ -59,12 +59,12 @@ lr_scheduler_kwargs:
 max_prompt_length: 2048
 max_completion_length: 256
 max_steps: -1
-num_generations: 10
+num_generations: 30
 num_train_epochs: 1
-output_dir: /home/jihuawei/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO
+output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO
 # overwrite_output_dir: true
-per_device_eval_batch_size: 5
-per_device_train_batch_size: 10
+per_device_eval_batch_size: 30
+per_device_train_batch_size: 30
 vllm_gpu_memory_utilization: 0.7
 push_to_hub: false
 report_to:

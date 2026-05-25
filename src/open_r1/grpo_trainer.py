@@ -355,7 +355,7 @@ class GRPOTrainer(Trainer):
         # it's safer to set it in all cases.
         set_seed(args.seed, device_specific=True)
 
-        if not is_vllm_available():
+        if is_vllm_available():
             raise ImportError(
                 "vLLM is not available and `use_vllm` is set to True. Please install vLLM with "
                 "`pip install vllm` to use it."
@@ -771,21 +771,24 @@ class GRPOTrainer(Trainer):
         b_uniq = b // g
 
         root = self.accelerator.unwrap_model(self.model)
-        vl_core = root.model
-        adaptor_delta_full, num_vis_full, imb_full = vl_core.compute_pruning_adaptor_delta(
-            input_ids, pixel_values, image_grid_thw
-        )
-        delta_splits = torch.split(adaptor_delta_full, num_vis_full)
-        adaptor_delta_u = torch.cat([delta_splits[j] for j in range(0, b, g)])
+        num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()
         num_vis_u = [num_vis_full[j] for j in range(0, b, g)]
-        
-        pixel_values_u = torch.split(pixel_values, [i*4 for i in num_vis_full])
+        input_ids_u = torch.stack([input_ids[j] for j in range(0, b, g)], dim=0)
+        pixel_values_u = torch.split(pixel_values, num_vis_full)
         pixel_values_u = torch.cat([pixel_values_u[j] for j in range(0, b, g)])
         image_grid_thw_u = torch.stack([image_grid_thw[j] for j in range(0, b, g)], dim=0)
+
+        vl_core = root.model
+        adaptor_delta_u, imb_u = vl_core.compute_pruning_adaptor_delta(
+            input_ids_u, pixel_values_u, image_grid_thw_u
+        )
+
         visionzip_logits = vl_core.compute_visionzip_logits(
             pixel_values_u, image_grid_thw_u
         )
 
+        # imb_u每个位置重复g次
+        imb_full = imb_u.repeat_interleave(g, dim=0)
         visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
         mask_log_probs = torch.zeros(b, device=device, dtype=adaptor_delta_u.dtype)
         for gi in range(g):
@@ -796,7 +799,7 @@ class GRPOTrainer(Trainer):
                 num_vis_u,
                 training=self.model.training,
             )
-            per_sample_masks = torch.split(flat_mask, num_vis_u)
+            per_sample_masks = torch.split(flat_mask, [i//4 for i in num_vis_u])
             for j in range(b_uniq):
                 row = j * g + gi
                 vis_idx = imb_full[row]

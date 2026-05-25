@@ -35,7 +35,6 @@ class BaseModelOutputWithDeepstackFeatures(BaseModelOutputWithPooling):
 
     deepstack_features: list[torch.FloatTensor] | None = None
     visonzip_attn_mean: torch.FloatTensor | None = None
-    visionzip_attn_key: torch.FloatTensor | None = None
 
 
 class RLTRQwen3VLVisionMLP(nn.Module):
@@ -248,35 +247,27 @@ class RLTRQwen3VLVisionAttention(nn.Module):
             with torch.no_grad():
                 seq_length = hidden_states.shape[0]
                 query_states, key_states, value_states = (
-                    self.qkv(hidden_states)
-                    .reshape(seq_length, 3, self.num_heads, -1)
-                    .permute(1, 0, 2, 3)
-                    .unbind(0)
+                    self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
                 )
                 cos, sin = position_embeddings
                 query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
 
-                # [T, H, D] -> [H, T, D]
-                query_states = query_states.permute(1, 0, 2).contiguous()
-                key_states = key_states.permute(1, 0, 2).contiguous()
+                query_states = query_states.transpose(0, 1).unsqueeze(0)
+                key_states = key_states.transpose(0, 1).unsqueeze(0)
 
-                scores = torch.matmul(query_states, key_states.transpose(-1, -2)) * self.scaling
-
-                block_mask = torch.full(
-                    (seq_length, seq_length),
-                    torch.finfo(scores.dtype).min,
-                    device=scores.device,
-                    dtype=scores.dtype,
-                )
-                for i in range(1, len(cu_seqlens)):
-                    s = int(cu_seqlens[i - 1].item())
-                    e = int(cu_seqlens[i].item())
-                    block_mask[s:e, s:e] = 0
-
-                scores = scores + block_mask[None, :, :]
-                attn_probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(query_states.dtype)
-
-            return attn_output, attn_probs, key_states
+                # MODIFIED: 这里将visionzip原先的，貌似是在多图里做的操作，变成在单图里的操作，否则太容易爆显存
+                # scores = torch.matmul(query_states, key_states.transpose(-1, -2)) * self.scaling
+                lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+                splits = [
+                    torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states)
+                ]
+                attn_outputs = [
+                    torch.matmul(q, k.transpose(2, 3)) * self.scaling
+                    for q, k in zip(*splits)
+                ]
+                attn_probs = [F.softmax(s, dim=-1, dtype=torch.float32).to(query_states.dtype) for s in attn_outputs]
+                
+            return attn_output, attn_probs
 
 
 
@@ -314,9 +305,9 @@ class RLTRQwen3VLVisionBlock(GradientCheckpointingLayer):
             )
             hidden_states = hidden_states + attn_output
             hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-            return hidden_states, None, None
+            return hidden_states, None
         else:
-            attn_output, attn_probs, attn_key = self.attn(
+            attn_output, attn_probs = self.attn(
                 self.norm1(hidden_states),
                 cu_seqlens=cu_seqlens,
                 rotary_pos_emb=rotary_pos_emb,
@@ -326,7 +317,7 @@ class RLTRQwen3VLVisionBlock(GradientCheckpointingLayer):
             )
             hidden_states = hidden_states + attn_output
             hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-            return hidden_states, attn_probs, attn_key
+            return hidden_states, attn_probs
 
 class RLTRQwen3VLTextRotaryEmbedding(nn.Module):
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
@@ -839,7 +830,7 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
             if not visionzip_add_out:
-                hidden_states, _, _ = blk(
+                hidden_states, _ = blk(
                     hidden_states,
                     cu_seqlens=cu_seqlens,
                     position_embeddings=position_embeddings,
@@ -847,7 +838,7 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
                 )
             else:
                 return_logits = layer_num == len_blocks - 1
-                hidden_states, attn_probs, attn_key = blk(
+                hidden_states, attn_probs = blk(
                     hidden_states,
                     cu_seqlens=cu_seqlens,
                     position_embeddings=position_embeddings,
@@ -856,7 +847,6 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
                 )
                 if return_logits:
                     last_attn_probs = attn_probs
-                    last_attn_key = attn_key
 
             if layer_num in self.deepstack_visual_indexes:
                 deepstack_feature = self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_num)](
@@ -867,10 +857,10 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
         merged_hidden_states = self.merger(hidden_states)
         # self.vision_mask = [None]*9 什么清朝遗孤？？？
 
-        if last_attn_probs is not None and last_attn_key is not None:
+        if last_attn_probs is not None:
             with torch.no_grad():
                 spatial_merge_unit = self.spatial_merge_unit
-                attn_mean = last_attn_probs.mean(dim=0).sum(dim=0)
+                attn_mean = torch.cat([attn_prob[0].mean(dim=0).sum(dim=0) for attn_prob in last_attn_probs])
 
                 if attn_mean.shape[0] % spatial_merge_unit == 0:
                     attn_mean = attn_mean.view(
@@ -878,32 +868,14 @@ class RLTRQwen3VLVisionModel(RLTRQwen3VLPreTrainedModel):
                         spatial_merge_unit,
                     ).mean(dim=-1)
 
-                # [H, raw_T, D] -> [1, merged_T, D]
-                if last_attn_key.shape[1] % spatial_merge_unit == 0:
-                    attn_key = (
-                        last_attn_key
-                        .view(
-                            last_attn_key.shape[0],
-                            last_attn_key.shape[1] // spatial_merge_unit,
-                            spatial_merge_unit,
-                            last_attn_key.shape[-1],
-                        )
-                        .mean(dim=2)
-                        .mean(dim=0)
-                        .unsqueeze(0)
-                    )
-                else:
-                    attn_key = last_attn_key.mean(dim=0).unsqueeze(0)
                 
                 last_attn_mean = attn_mean
-                last_attn_key = attn_key
 
         return BaseModelOutputWithDeepstackFeatures(
             last_hidden_state=hidden_states,
             pooler_output=merged_hidden_states,
             deepstack_features=deepstack_feature_lists,
             visonzip_attn_mean=last_attn_mean if visionzip_add_out else None,
-            visionzip_attn_key=last_attn_key if visionzip_add_out else None,
         )
 
 
@@ -1018,6 +990,31 @@ class RLTRQwen3VLTextModel(RLTRQwen3VLPreTrainedModel):
                 min_val = torch.finfo(attention_mask.dtype).min
                 block_keys = dropped_image_keys[:, None, None, :].expand_as(attention_mask)
                 attention_mask = attention_mask.masked_fill(block_keys, min_val)
+        elif ( # Flash Attention是2维的attention mask
+            visual_mask is not None
+            and image_token_mask is not None
+            and attention_mask is not None
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.dim() == 2
+        ):
+            vm = visual_mask.to(device=attention_mask.device, dtype=torch.bool)
+            im = image_token_mask.to(device=attention_mask.device, dtype=torch.bool)
+            if vm.shape == im.shape and vm.shape[0] == attention_mask.shape[0]:
+                seq_attn = attention_mask.shape[1]
+                seq_vm = vm.shape[1]
+                if seq_vm < seq_attn:
+                    pad = seq_attn - seq_vm
+                    vm = F.pad(vm, (0, pad), value=False)
+                    im = F.pad(im, (0, pad), value=False)
+                elif seq_vm > seq_attn:
+                    vm = vm[:, :seq_attn]
+                    im = im[:, :seq_attn]
+                image_token_keep_mask = im & vm
+                attention_mask = torch.where(
+                    im,
+                    image_token_keep_mask.to(dtype=attention_mask.dtype, device=attention_mask.device),
+                    attention_mask,
+                )
 
         hidden_states = inputs_embeds
 
@@ -1149,6 +1146,7 @@ class VisionTokenPruningAdaptor(nn.Module):
 
             # 输出标量 delta（零初始化，初期 ≈ 0）
             delta = self.out_proj(attn_out).squeeze(-1)  # (num_vis,)
+            delta = F.normalize(delta, dim=-1)
             all_deltas.append(delta)
 
         adaptor_delta = torch.cat(all_deltas, dim=0)  # (total_vision_tokens,)
@@ -1179,7 +1177,7 @@ class VisionTokenPruningAdaptor(nn.Module):
         logits = visionzip_logits + adaptor_delta  # (total_vision_tokens,)
 
         # 按样本分别处理（每个样本的 k 不同）
-        logit_splits = torch.split(logits, num_vis_per_sample)
+        logit_splits = torch.split(logits, [i//4 for i in num_vis_per_sample])
 
         all_masks = []
         all_log_probs = []
@@ -1317,9 +1315,8 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
         inputs_embeds, image_token_bool = self.build_inputs_embeds_for_pruning_policy(
             input_ids, pixel_values, image_grid_thw
         )
-        num_vis_per_sample = image_token_bool.sum(dim=1).tolist()
         adaptor_delta = self.pruning_adaptor(inputs_embeds, image_token_bool)
-        return adaptor_delta, num_vis_per_sample, image_token_bool
+        return adaptor_delta, image_token_bool
 
     def compute_visionzip_logits(
         self,
@@ -1333,10 +1330,11 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
             image_outputs: BaseModelOutputWithDeepstackFeatures = self.get_image_features(
                 pixel_values, image_grid_thw, return_dict=True, visionzip_add_out=True,
             )
-            
+            visonzip_attn_mean = image_outputs.visonzip_attn_mean
+            # 归一化
+            visonzip_attn_logits = F.normalize(visonzip_attn_mean, dim=-1)
 
-            
-
+        return visonzip_attn_logits
 
 
     def get_input_embeddings(self):
@@ -1675,34 +1673,32 @@ class RLTRQwen3VLModel(RLTRQwen3VLPreTrainedModel):
             image_token_bool = image_mask[..., 0]
             self.image_token_mask = image_token_bool
             if not getattr(self, "_pruning_masks_from_trainer", False) and not self.training:
+                num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()                
                 # _pruning_masks_from_trainer=False，此时用的是eval的逻辑
                 # visual mask由modeling_rltrqwen3_vl.py内部得到，而不是在外面传入
-                adaptor_delta_full, num_vis_full, imb_full = self.compute_pruning_adaptor_delta(
-                    input_ids, pixel_values, image_grid_thw
-                )
-                delta_splits = torch.split(adaptor_delta_full, num_vis_full)
-                adaptor_delta_u = torch.cat([delta_splits[j] for j in range(0, input_ids.size(0), 1)])
-                num_vis_u = [num_vis_full[j] for j in range(0, input_ids.size(0), 1)]
-                visionzip_logits = self.compute_visionzip_logits(
+                adaptor_delta_full, imb_full = self.compute_pruning_adaptor_delta(
                     input_ids, pixel_values, image_grid_thw
                 )
 
+                visionzip_logits = self.compute_visionzip_logits(
+                    pixel_values, image_grid_thw
+                )
+
                 visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
-                mask_log_probs = torch.zeros(input_ids.size(0), device=adaptor_delta_u.device, dtype=adaptor_delta_u.dtype)
-                for gi in range(1):
-                    flat_mask, log_p = self.pruning_adaptor.compute_mask(
-                        adaptor_delta_u,
-                        visionzip_logits,
-                        self.keep_ratio,
-                        num_vis_u,
-                        training=self.training,
-                    )
-                    per_sample_masks = torch.split(flat_mask, num_vis_u)
-                    for j in range(input_ids.size(0)):
-                        row = j * 1 + gi
-                        vis_idx = imb_full[row]
-                        visual_mask_rows[row, vis_idx] = per_sample_masks[j]
-                        mask_log_probs[row] = log_p[j]
+                mask_log_probs = torch.zeros(input_ids.size(0), device=adaptor_delta_full.device, dtype=adaptor_delta_full.dtype)
+                flat_mask, log_p = self.pruning_adaptor.compute_mask(
+                    adaptor_delta_full,
+                    visionzip_logits,
+                    self.keep_ratio,
+                    num_vis_full,
+                    training=self.training,
+                )
+                per_sample_masks = torch.split(flat_mask, [i // 4 for i in num_vis_full])
+                for j in range(input_ids.size(0)):
+                    row = j * 1
+                    vis_idx = imb_full[row]
+                    visual_mask_rows[row, vis_idx] = per_sample_masks[j]
+                    mask_log_probs[row] = log_p[j]
                 self.visual_mask = visual_mask_rows
         else:
             # Keep dropout key masks across decode steps (no pixel_values). Clear only when not using KV cache.

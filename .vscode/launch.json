@@ -13,7 +13,7 @@
                 "--model",
                 "rltrqwen3_vl",
                 "--model_args",
-                "pretrained=/home/jihuawei/storage/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO_lr1e-4_ep5_ratio0.2,attn_implementation=eager,max_pixels=1003520,min_pixels=14112,ratio=0.88",
+                "pretrained=/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-GRPO_lr1e-4_ep5_ratio0.2,attn_implementation=eager,max_pixels=1003520,min_pixels=14112,ratio=0.88",
                 "--tasks",
                 "mme",
                 "--batch_size",
@@ -21,7 +21,7 @@
                 "--limit",
                 "8",
                 "--output_path",
-                "/home/jihuawei/storage/workspace/RLTR/eval/results/lmms-eval",
+                "/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/eval/results/lmms-eval",
                 "--eval_name",
                 "ratio-0.2"
             ],
@@ -35,7 +35,7 @@
             "program": "${file}",
             "args": [
                 "--config",
-                "/home/jihuawei/storage/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/grpo/config_demo_refcoco.yaml"
+                "/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/grpo/config_demo_refcoco.yaml"
             ],
             "console": "integratedTerminal"
         },
@@ -46,9 +46,10 @@
             "program": "${file}",
             "args": [
                 "--config",
-                "/home/jihuawei/storage/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/grpo/config_demo_mme.yaml"
+                "/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/grpo/config_demo_mme.yaml"
             ],
-            "console": "integratedTerminal"
+            "console": "integratedTerminal",
+            "justMyCode": false
         },
         {
             "name": "Python 调试程序: 当前文件",
