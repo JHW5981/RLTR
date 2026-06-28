@@ -3,13 +3,49 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
 
 from datasets import DatasetDict
-from dataset.make_conversation import _make_conversation_mme, _make_conversation_refcoco
+from dataset.make_conversation import _make_conversation_mme, _make_conversation_refcoco, _make_conversation_sharegpt4v
 
 from open_r1.configs import GRPOConfig, GRPOScriptArguments
 from open_r1.utils import get_dataset
+
+
+def _keep_prompt_columns_only(dataset):
+    """Drop raw image / bbox columns after prompts are built to avoid PIL decode in DataLoader."""
+    keep = {"prompts", "answer"}
+    remove = [name for name in dataset.column_names if name not in keep]
+    if remove:
+        dataset = dataset.remove_columns(remove)
+    return dataset
+
+LLAVA_PRETRAIN_ROOT = "/mnt/inaisfs/home/hbysci/sci_1/pretraining_data/liuhaotian/LLaVA-Pretrain"
+LLAVA_INSTRUCT_ROOT = "/mnt/inaisfs/home/hbysci/sci_1/pretraining_data/liuhaotian/LLaVA-Instruct-150K"
+LLAVA_PRETRAIN_PREFIX = "llava/llava_pretrain"
+
+
+def _resolve_sharegpt4v_image_path(image_obj: str) -> str:
+    if LLAVA_PRETRAIN_PREFIX in image_obj:
+        return os.path.join(
+            LLAVA_PRETRAIN_ROOT,
+            image_obj[len(LLAVA_PRETRAIN_PREFIX) + 1 :],
+        )
+    return os.path.join(LLAVA_INSTRUCT_ROOT, image_obj)
+
+
+def _resolve_sharegpt4v_images(example):
+    if isinstance(example["image"], list):
+        example["image"] = [_resolve_sharegpt4v_image_path(str(img)) for img in example["image"]]
+    else:
+        example["image"] = _resolve_sharegpt4v_image_path(str(example["image"]))
+    return example
+
+
+def _all_sharegpt4v_images_exist(example):
+    images = example["image"] if isinstance(example["image"], list) else [example["image"]]
+    return all(os.path.isfile(str(img)) for img in images)
 
 
 def prepare_mme_grpo_vl_dataset(
@@ -22,7 +58,7 @@ def prepare_mme_grpo_vl_dataset(
     split = full_dataset.train_test_split(test_size=0.2, seed=training_args.seed)
     out = DatasetDict(train=split["train"], test=split["test"])
     logger.info(
-        "Dataset split 80%%/20%%: "
+        "Dataset split 80%/20%: "
         f"train={len(out['train'])}, test={len(out['test'])}, total={len(full_dataset)}"
     )    
 
@@ -32,7 +68,51 @@ def prepare_mme_grpo_vl_dataset(
     if nproc is not None and nproc > 1:
         map_kw["num_proc"] = nproc
         logger.info("Dataset.map using num_proc=%s (multiprocessing, not threads)", nproc)
-    return out.map(mapper, **map_kw)
+    mapped = out.map(mapper, **map_kw)
+    return DatasetDict({split: _keep_prompt_columns_only(mapped[split]) for split in mapped})
+
+
+def prepare_sharegpt4v_grpo_vl_dataset(
+    script_args: GRPOScriptArguments,
+    training_args: GRPOConfig,
+    logger: logging.Logger,
+) -> DatasetDict:
+    dataset = get_dataset(script_args)
+
+    # # 先把dataset[*]['image']里有sam的删掉，这个数据还没下载好
+    # def _no_sam_image(example):
+    #     images = example["image"] if isinstance(example["image"], list) else [example["image"]]
+    #     return not any("sam" in str(img) for img in images)
+    # dataset = dataset.filter(_no_sam_image)
+    # debug: 只用前 1000 条
+    dataset = dataset.select(range(min(1000, len(dataset))))
+
+    before_path_filter = len(dataset)
+    dataset = dataset.map(_resolve_sharegpt4v_images)
+    dataset = dataset.filter(_all_sharegpt4v_images_exist)
+    logger.info(
+        "ShareGPT4V image path resolve: kept %s / %s samples (dropped missing files)",
+        len(dataset),
+        before_path_filter,
+    )
+
+    full_dataset = dataset
+    split = full_dataset.train_test_split(test_size=0.2, seed=training_args.seed)
+    out = DatasetDict(train=split["train"], test=split["test"])
+    logger.info(
+        "Dataset split 80%/20%: "
+        f"train={len(out['train'])}, test={len(out['test'])}, total={len(full_dataset)}"
+    )    
+
+    mapper = partial(_make_conversation_sharegpt4v, prompt_column=script_args.dataset_prompt_column)
+    map_kw = {}
+    nproc = script_args.dataset_map_num_proc
+    if nproc is not None and nproc > 1:
+        map_kw["num_proc"] = nproc
+        logger.info("Dataset.map using num_proc=%s (multiprocessing, not threads)", nproc)
+    mapped = out.map(mapper, **map_kw)
+    return DatasetDict({split: _keep_prompt_columns_only(mapped[split]) for split in mapped})
+
 
 def prepare_refcoco_grpo_vl_dataset(
     script_args: GRPOScriptArguments,
@@ -72,4 +152,5 @@ def prepare_refcoco_grpo_vl_dataset(
         map_kw["num_proc"] = nproc
         map_kw["writer_batch_size"] = 50
         logger.info("Dataset.map using num_proc=%s (multiprocessing, not threads)", nproc)
-    return out.map(mapper, **map_kw)
+    mapped = out.map(mapper, **map_kw)
+    return DatasetDict({split: _keep_prompt_columns_only(mapped[split]) for split in mapped})

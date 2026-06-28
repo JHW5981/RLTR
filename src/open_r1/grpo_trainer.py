@@ -410,7 +410,8 @@ class GRPOTrainer(Trainer):
         # In GRPOTrainer, we preprocess data, so using the model's signature columns doesn't work.
         # Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
-            self._signature_columns = ["prompts", "answer", "segmentation", "bbox", "image"]
+            # Images live inside `prompts` as JPEG bytes; do not keep `image` (HF Image decode is slow).
+            self._signature_columns = ["prompts", "answer"]
 
     # This method overrides `Trainer.get_train_dataloader` to support our custom batching strategy.
     # Instead of returning a standard per-step batch (i.e., `per_device_batch_size), our dataloader loads an
@@ -690,18 +691,14 @@ class GRPOTrainer(Trainer):
     @staticmethod
     def _to_pil_image_for_vllm(image_obj: Any) -> Any:
         if isinstance(image_obj, PILImage.Image):
-            return image_obj
+            return image_obj.convert("RGB") if image_obj.mode != "RGB" else image_obj
         if isinstance(image_obj, dict):
             image_bytes = image_obj.get("bytes")
             image_path = image_obj.get("path")
             if image_bytes is not None:
-                image = PILImage.open(BytesIO(image_bytes))
-                image.load()
-                return image
+                return PILImage.open(BytesIO(image_bytes)).convert("RGB")
             if image_path is not None:
-                image = PILImage.open(image_path)
-                image.load()
-                return image
+                return PILImage.open(image_path).convert("RGB")
         return image_obj
 
     def _deserialize_messages_content_images_to_pil(self, messages: list[dict[str, Any]]) -> None:
@@ -824,6 +821,7 @@ class GRPOTrainer(Trainer):
                         attention_mask=attention_mask,
                         pixel_values=pixel_values,
                         image_grid_thw=image_grid_thw,
+                        mm_token_type_ids=mm_token_type_ids,
                         generation_config=self.generation_config,
                     )
         finally:

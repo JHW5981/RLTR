@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import PIL
 from PIL import ImageDraw
 from PIL.Image import Image
@@ -23,14 +24,12 @@ def _make_conversation_mme(example: dict, prompt_column: str) -> dict:
     image_list = example["image"] if isinstance(example["image"], list) else [example["image"]]
     for image_idx, image_obj in enumerate(image_list):
         image = _to_pil_image(image_obj)
-        original_size = image.size
         if smart_resize is not None:
             width, height = image.size
             resized_height, resized_width = smart_resize(
                 height, width, factor=28, max_pixels=1280 * 28 * 28
             )
             image = image.resize((resized_width, resized_height))
-            print(f"Resized image size is {image.size} for original size {original_size}.")
         image_data.append(image)
 
     placeholders = [{"type": "image", "image": _pil_image_to_arrow_value(image_d)} for image_d in image_data]
@@ -47,6 +46,34 @@ def _make_conversation_mme(example: dict, prompt_column: str) -> dict:
     ]
     return {"prompts": prompts}
 
+
+def _make_conversation_sharegpt4v(example: dict, prompt_column: str) -> dict:
+    image_data = []
+    image_list = example["image"] if isinstance(example["image"], list) else [example["image"]]
+    for image_idx, image_obj in enumerate(image_list):
+        image = _to_pil_image(image_obj)
+        if smart_resize is not None:
+            width, height = image.size
+            resized_height, resized_width = smart_resize(
+                height, width, factor=28, max_pixels=1280 * 28 * 28
+            )
+            image = image.resize((resized_width, resized_height))
+        image_data.append(image)
+
+    placeholders = [{"type": "image", "image": _pil_image_to_arrow_value(image_d)} for image_d in image_data]
+    # Every message uses list-valued content so Arrow does not mix str vs list on the same field.
+    prompts = [
+        {"role": "system", "content": [{"type": "text", "text": "You are a helpful assistant."}]},
+        {
+            "role": "user",
+            "content": [
+                *placeholders,
+                {"type": "text", "text": example["conversations"][0]["value"].replace("\n<image>", "").replace("<image>", "")},
+            ],
+        },
+    ]
+    answer = example["conversations"][-1]["value"]
+    return {"prompts": prompts, "answer": answer}
 
 def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -168,9 +195,11 @@ def _post_process_image(image_obj, boxes) -> Image:
 
 
 def _pil_image_to_arrow_value(image: Image) -> dict:
-    """HF Datasets / Arrow cannot store raw PIL.Image; use bytes like Image() feature."""
+    """Serialize PIL image as JPEG bytes for Arrow (faster decode than PNG at train time)."""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
     buf = BytesIO()
-    image.save(buf, format="PNG")
+    image.save(buf, format="JPEG", quality=95)
     return {"bytes": buf.getvalue()}
 
 

@@ -1,3 +1,3 @@
-from .grpo_prepare import prepare_refcoco_grpo_vl_dataset, prepare_mme_grpo_vl_dataset
+from .grpo_prepare import prepare_refcoco_grpo_vl_dataset, prepare_mme_grpo_vl_dataset, prepare_sharegpt4v_grpo_vl_dataset
 
-__all__ = ["prepare_refcoco_grpo_vl_dataset", "prepare_mme_grpo_vl_dataset"]
+__all__ = ["prepare_refcoco_grpo_vl_dataset", "prepare_mme_grpo_vl_dataset", "prepare_sharegpt4v_grpo_vl_dataset"]

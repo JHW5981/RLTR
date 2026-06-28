@@ -8,7 +8,7 @@ import transformers
 from transformers import set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
-from dataset import prepare_refcoco_grpo_vl_dataset, prepare_mme_grpo_vl_dataset
+from dataset import prepare_refcoco_grpo_vl_dataset, prepare_mme_grpo_vl_dataset, prepare_sharegpt4v_grpo_vl_dataset
 from open_r1.configs import GRPOConfig, GRPOScriptArguments, RLTRModelConfig
 from open_r1.rewards import get_reward_funcs
 from open_r1.utils import get_model, get_tokenizer
@@ -59,6 +59,8 @@ def main(script_args, training_args, model_args):
 
     if "mme" in script_args.dataset_name.lower():
         dataset = prepare_mme_grpo_vl_dataset(script_args, training_args, logger)
+    elif "sharegpt4v" in script_args.dataset_name.lower():
+        dataset = prepare_sharegpt4v_grpo_vl_dataset(script_args, training_args, logger)
     elif "refcoco" in script_args.dataset_name.lower():
         dataset = prepare_refcoco_grpo_vl_dataset(script_args, training_args, logger)
 
