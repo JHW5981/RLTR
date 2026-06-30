@@ -113,6 +113,16 @@ def _get_attr(obj, name: str, default):
     return val
 
 
+def _image_token_id(config) -> int:
+    """HF LLaVA uses ``image_token_index``; newer configs also alias ``image_token_id``."""
+    token_id = getattr(config, "image_token_index", None)
+    if token_id is None:
+        token_id = getattr(config, "image_token_id", None)
+    if token_id is None:
+        raise AttributeError("LlavaConfig missing image_token_index/image_token_id")
+    return int(token_id)
+
+
 @torch.no_grad()
 def _conditional_dpp_select(
     image_features: torch.Tensor,
@@ -192,8 +202,32 @@ def _insert_pruned_image_features(
     return out, None
 
 
+def _clip_encoder_layer_forward(layer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    layer_outputs = layer(hidden_states, attention_mask=None)
+    return layer_outputs[0] if isinstance(layer_outputs, tuple) else layer_outputs
+
+
 class CDPrunerCLIPVisionModel(_CLIPVisionModel):
     """CLIP vision tower with optional text tower for CDPruner relevance."""
+
+    def _extract_patch_hidden_states(
+        self,
+        pixel_values: torch.Tensor,
+        vision_feature_layer: int,
+        vision_feature_select_strategy: str,
+    ) -> torch.Tensor:
+        """Manual CLIP encoder forward (transformers 5.x no longer returns hidden_states on vision forward)."""
+        hidden_states = self.embeddings(pixel_values)
+        hidden_states = self.pre_layrnorm(hidden_states)
+        all_hidden_states = [hidden_states]
+        for layer in self.encoder.layers:
+            hidden_states = _clip_encoder_layer_forward(layer, hidden_states)
+            all_hidden_states.append(hidden_states)
+
+        selected = all_hidden_states[vision_feature_layer]
+        if vision_feature_select_strategy == "default":
+            selected = selected[:, 1:]
+        return selected.to(dtype=self.dtype)
 
     def load_text_tower(self, model_name: Optional[str] = None):
         if getattr(self, "_cdpruner_text_loaded", False):
@@ -234,56 +268,26 @@ class CDPrunerCLIPVisionModel(_CLIPVisionModel):
         if texts is None:
             raise ValueError("texts is required for CDPruner encoding.")
 
-        use_cuda_streams = pixel_values.is_cuda and torch.cuda.is_available()
+        patch_features = self._extract_patch_hidden_states(
+            pixel_values, vision_feature_layer, vision_feature_select_strategy
+        )
 
-        if use_cuda_streams:
-            image_stream = torch.cuda.Stream()
-            text_stream = torch.cuda.Stream()
+        text_inputs = self.text_tokenizer(text=texts, return_tensors="pt")
+        text_segment = (text_inputs.input_ids.shape[1] - 1) // self.max_position_embeddings + 1
+        text_padding = self.max_position_embeddings * text_segment - text_inputs.input_ids.shape[1]
+        text_inputs = {
+            k: torch.cat([v, v.new_zeros((v.shape[0], text_padding))], dim=1)
+            .reshape(-1, self.max_position_embeddings)
+            .to(device=self.device)
+            for k, v in text_inputs.items()
+        }
+        text_out = self.clip_model.get_text_features(**text_inputs)
+        text_embeds = text_out.pooler_output if hasattr(text_out, "pooler_output") else text_out
 
-            with torch.cuda.stream(image_stream):
-                image_outputs = self(pixel_values, output_hidden_states=True)
-                selected = image_outputs.hidden_states[vision_feature_layer]
-                if vision_feature_select_strategy == "default":
-                    patch_features = selected[:, 1:]
-                else:
-                    patch_features = selected
-                patch_features = patch_features.to(pixel_values.dtype)
-
-            with torch.cuda.stream(text_stream):
-                text_inputs = self.text_tokenizer(text=texts, return_tensors="pt")
-                text_segment = (text_inputs.input_ids.shape[1] - 1) // self.max_position_embeddings + 1
-                text_padding = self.max_position_embeddings * text_segment - text_inputs.input_ids.shape[1]
-                text_inputs = {
-                    k: torch.cat([v, v.new_zeros((v.shape[0], text_padding))], dim=1)
-                    .reshape(-1, self.max_position_embeddings)
-                    .to(device=self.device)
-                    for k, v in text_inputs.items()
-                }
-                text_embeds = self.clip_model.get_text_features(**text_inputs)
-
-            torch.cuda.synchronize()
-        else:
-            image_outputs = self(pixel_values, output_hidden_states=True)
-            selected = image_outputs.hidden_states[vision_feature_layer]
-            if vision_feature_select_strategy == "default":
-                patch_features = selected[:, 1:]
-            else:
-                patch_features = selected
-            patch_features = patch_features.to(pixel_values.dtype)
-
-            text_inputs = self.text_tokenizer(text=texts, return_tensors="pt")
-            text_segment = (text_inputs.input_ids.shape[1] - 1) // self.max_position_embeddings + 1
-            text_padding = self.max_position_embeddings * text_segment - text_inputs.input_ids.shape[1]
-            text_inputs = {
-                k: torch.cat([v, v.new_zeros((v.shape[0], text_padding))], dim=1)
-                .reshape(-1, self.max_position_embeddings)
-                .to(device=self.device)
-                for k, v in text_inputs.items()
-            }
-            text_embeds = self.clip_model.get_text_features(**text_inputs)
-
-        image_embeds = self.vision_model.post_layernorm(patch_features)
-        image_embeds = self.visual_projection(image_embeds.float()).to(patch_features.dtype)
+        ln_dtype = self.post_layernorm.weight.dtype
+        image_embeds = self.post_layernorm(patch_features.to(dtype=ln_dtype))
+        proj_dtype = self.visual_projection.weight.dtype
+        image_embeds = self.visual_projection(image_embeds.to(dtype=proj_dtype)).to(patch_features.dtype)
         return patch_features, image_embeds, text_embeds
 
 
@@ -325,7 +329,7 @@ class LlavaCDPrunerModel(_LlavaModel):
             )
             projected = self.multi_modal_projector(patch_features)
             index_masks = _conditional_dpp_select(projected, image_embeds, text_embeds, visual_token_num)
-            pruned = projected[index_masks[b]]
+            pruned = projected[b, index_masks[b]]
             outputs.append(pruned)
         return outputs
 
@@ -349,9 +353,12 @@ class LlavaCDPrunerModel(_LlavaModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
+        if texts is None:
+            texts = getattr(self, "_cdpruner_texts", None)
+
         image_hidden_states = None
         old_seq_len = int(inputs_embeds.shape[1])
-        is_prefill = input_ids is not None and input_ids.shape[1] > 1
+        is_prefill = input_ids is None or int(input_ids.shape[1]) > 1
 
         if pixel_values is not None and texts is not None and is_prefill:
             visual_token_num = _get_attr(self, "cdpruner_visual_token_num", DEFAULT_VISUAL_TOKEN_NUM)
@@ -365,7 +372,7 @@ class LlavaCDPrunerModel(_LlavaModel):
             image_features = torch.cat(image_feature_list, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             image_hidden_states = image_features
 
-            image_token_bool = (input_ids == self.config.image_token_id) if input_ids is not None else None
+            image_token_bool = (input_ids == _image_token_id(self.config)) if input_ids is not None else None
             if image_token_bool is None or not image_token_bool.any():
                 special_image_mask = self.get_placeholder_mask(
                     input_ids, inputs_embeds=inputs_embeds, image_features=image_features
@@ -378,6 +385,9 @@ class LlavaCDPrunerModel(_LlavaModel):
                     position_ids = position_ids[:, seq_keep]
                 if attention_mask is not None and attention_mask.ndim == 2:
                     attention_mask = attention_mask[:, seq_keep]
+                cache_position = kwargs.get("cache_position")
+                if cache_position is not None and int(cache_position.shape[-1]) == int(seq_keep.shape[0]):
+                    kwargs["cache_position"] = cache_position[seq_keep]
 
             if not getattr(self, "_cdpruner_debug_printed", False):
                 new_seq = int(inputs_embeds.shape[1])
@@ -489,32 +499,35 @@ class LlavaForConditionalGeneration(_LlavaForConditionalGeneration):
         **kwargs,
     ) -> Union[tuple, CausalLMOutputWithPast]:
         if texts is not None:
-            kwargs["texts"] = texts
-        return super().forward(
-            input_ids=input_ids,
-            pixel_values=pixel_values,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
-            vision_feature_layer=vision_feature_layer,
-            vision_feature_select_strategy=vision_feature_select_strategy,
-            labels=labels,
-            cache_position=cache_position,
-            logits_to_keep=logits_to_keep,
-            **kwargs,
-        )
+            self.model._cdpruner_texts = texts
+        try:
+            return super().forward(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                vision_feature_layer=vision_feature_layer,
+                vision_feature_select_strategy=vision_feature_select_strategy,
+                labels=labels,
+                cache_position=cache_position,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+        finally:
+            if texts is not None and hasattr(self.model, "_cdpruner_texts"):
+                del self.model._cdpruner_texts
 
-    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, inputs_embeds=None, **kwargs):
-        texts = kwargs.pop("texts", None)
-        model_inputs = super().prepare_inputs_for_generation(
-            input_ids, past_key_values=past_key_values, inputs_embeds=inputs_embeds, **kwargs
-        )
+    def generate(self, *args, texts=None, **kwargs):
+        """Stash question text for CDPruner DPP without overriding LLaVA prepare_inputs."""
         if texts is not None:
-            model_inputs["texts"] = texts
-        if past_key_values is not None:
-            model_inputs.pop("pixel_values", None)
-        return model_inputs
+            self.model._cdpruner_texts = texts
+        try:
+            return super().generate(*args, **kwargs)
+        finally:
+            if hasattr(self.model, "_cdpruner_texts"):
+                del self.model._cdpruner_texts
 
 
 __all__ = ["LlavaForConditionalGeneration"]

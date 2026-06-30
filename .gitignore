@@ -2,5 +2,11 @@
 logs/
 data/
 wandb/
-eval/
 test/
+eval/analysis-baselines
+eval/analysis-bench-swap
+eval/dust
+eval/results
+eval/VLMEvalKit
+eval/*.sh
+

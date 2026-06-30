@@ -75,6 +75,41 @@ def _make_conversation_sharegpt4v(example: dict, prompt_column: str) -> dict:
     answer = example["conversations"][-1]["value"]
     return {"prompts": prompts, "answer": answer}
 
+
+ROLE_MAP_SHAREGPT = {"human": "user", "gpt": "assistant", "system": "system"}
+
+
+def _strip_sharegpt_image_placeholder(text: str) -> str:
+    text = text.replace("\n<image>", "").replace("<image>\n", "").replace("<image>", "")
+    return text.strip()
+
+
+def convert_sharegpt4v_to_sft(example: dict, system_prompt: str | None = None) -> dict:
+    """Convert ShareGPT/LLaVA-style rows to TRL SFTTrainer VLM format (messages + image path)."""
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": [{"type": "text", "text": system_prompt}]})
+
+    for turn in example["conversations"]:
+        role = ROLE_MAP_SHAREGPT.get(turn.get("from"), turn.get("from"))
+        value = turn.get("value") or ""
+        has_image = "<image>" in value
+        text = _strip_sharegpt_image_placeholder(value)
+
+        if role == "user" and has_image:
+            content = [{"type": "image"}, {"type": "text", "text": text}]
+        else:
+            content = [{"type": "text", "text": text}]
+        messages.append({"role": role, "content": content})
+
+    image_list = example["image"] if isinstance(example["image"], list) else [example["image"]]
+    result: dict = {"messages": messages}
+    if len(image_list) == 1:
+        result["image"] = image_list[0]
+    else:
+        result["images"] = image_list
+    return result
+
 def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 

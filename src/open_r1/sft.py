@@ -36,18 +36,21 @@ accelerate launch --config_file=recipes/accelerate_configs/zero3.yaml src/open_r
 import logging
 import os
 import sys
-
+import torch
 import datasets
 import transformers
 from transformers import set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
+from dataset import prepare_sharegpt4v_sft_dataset
 from open_r1.configs import RLTRModelConfig, ScriptArguments, SFTConfig
 from open_r1.utils import get_dataset, get_model, get_tokenizer
+from open_r1.utils.model_utils import configure_pruning_adaptor_only_training
 from open_r1.utils.callbacks import VisionTokenKeepRatioAnnealCallback, get_callbacks
 from open_r1.utils.wandb_logging import init_wandb_training
-from trl import SFTTrainer, TrlParser, get_peft_config, setup_chat_format
+from open_r1.sft_trainer import SFTTrainer
 
+from trl import TrlParser, get_peft_config # setup_chat_format
 
 logger = logging.getLogger(__name__)
 
@@ -87,13 +90,41 @@ def main(script_args, training_args, model_args):
     ######################################
     # Load dataset, tokenizer, and model #
     ######################################
-    dataset = get_dataset(script_args)
+    if script_args.dataset_name and "sharegpt4v" in script_args.dataset_name.lower():
+        dataset = prepare_sharegpt4v_sft_dataset(script_args, training_args, logger)
+        train_dataset = dataset["train"]
+        eval_dataset = dataset["test"]
+    else:
+        dataset = get_dataset(script_args)
+        split = dataset.train_test_split(test_size=0.2, seed=training_args.seed)
+        train_dataset = split["train"]
+        eval_dataset = split["test"]
+
     tokenizer = get_tokenizer(model_args, training_args)
     model = get_model(model_args, training_args)
+    # 训练时需要重新初始化，不训练的时候不需要
+    # from_pretrain会把pruning_adaptor的权重变得不可知（还可能有nan），这里手动再初始化一遍
+    pruning_adaptor = model.model.pruning_adaptor
+    with torch.no_grad():
+        for block in pruning_adaptor.blocks:
+            for proj in (block.q_proj, block.k_vis, block.v_vis, block.k_txt, block.v_txt):
+                torch.nn.init.xavier_uniform_(proj.weight)
+
+        torch.nn.init.zeros_(pruning_adaptor.out_proj.weight)
+        torch.nn.init.zeros_(pruning_adaptor.out_proj.bias)
+    logger.info(f"*** RLTR Keep Ratio is {model.model.keep_ratio}***")
+
+    train_adaptor_only = getattr(training_args, "use_pruning_adaptor_grpo", True)
+    if train_adaptor_only:
+        if not configure_pruning_adaptor_only_training(model, enabled=True):
+            raise ValueError("use_pruning_adaptor_grpo=True but model has no pruning_adaptor.")
+    else:
+        logger.warning("Full-model SFT: use_pruning_adaptor_grpo=False, all parameters are trainable.")
 
     if tokenizer.chat_template is None:
-        logger.info("No chat template provided, defaulting to ChatML.")
-        model, tokenizer = setup_chat_format(model, tokenizer, format="chatml")
+        raise ValueError("No chat template provided, defaulting to ChatML.")
+        # logger.info("No chat template provided, defaulting to ChatML.")
+        # model, tokenizer = setup_chat_format(model, tokenizer, format="chatml")
 
     ############################
     # Initialize the SFT Trainer
@@ -101,8 +132,8 @@ def main(script_args, training_args, model_args):
     trainer = SFTTrainer(
         model=model,
         args=training_args,
-        train_dataset=dataset[script_args.dataset_train_split],
-        eval_dataset=(dataset[script_args.dataset_test_split] if training_args.eval_strategy != "no" else None),
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
         processing_class=tokenizer,
         peft_config=get_peft_config(model_args),
         callbacks=get_callbacks(training_args, model_args),
@@ -121,7 +152,7 @@ def main(script_args, training_args, model_args):
         checkpoint = last_checkpoint
     train_result = trainer.train(resume_from_checkpoint=checkpoint)
     metrics = train_result.metrics
-    metrics["train_samples"] = len(dataset[script_args.dataset_train_split])
+    metrics["train_samples"] = len(train_dataset)
     trainer.log_metrics("train", metrics)
     trainer.save_metrics("train", metrics)
     trainer.save_state()
@@ -132,7 +163,7 @@ def main(script_args, training_args, model_args):
     logger.info("*** Save model ***")
     # Align the model's generation config with the tokenizer's eos token
     # to avoid unbounded generation in the transformers `pipeline()` function
-    trainer.model.generation_config.eos_token_id = tokenizer.eos_token_id
+    trainer.model.generation_config.eos_token_id = tokenizer.tokenizer.eos_token_id
     trainer.save_model(training_args.output_dir)
     logger.info(f"Model saved to {training_args.output_dir}")
 
@@ -153,7 +184,7 @@ def main(script_args, training_args, model_args):
     if training_args.do_eval:
         logger.info("*** Evaluate ***")
         metrics = trainer.evaluate()
-        metrics["eval_samples"] = len(dataset[script_args.dataset_test_split])
+        metrics["eval_samples"] = len(eval_dataset)
         trainer.log_metrics("eval", metrics)
         trainer.save_metrics("eval", metrics)
 

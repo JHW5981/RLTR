@@ -63,6 +63,8 @@ def main(script_args, training_args, model_args):
         dataset = prepare_sharegpt4v_grpo_vl_dataset(script_args, training_args, logger)
     elif "refcoco" in script_args.dataset_name.lower():
         dataset = prepare_refcoco_grpo_vl_dataset(script_args, training_args, logger)
+    else:
+        raise ValueError(f"Dataset {script_args.dataset_name} not supported")
 
     ################
     # Load tokenizer
@@ -78,9 +80,10 @@ def main(script_args, training_args, model_args):
     # from_pretrain会把pruning_adaptor的权重变得不可知（还可能有nan），这里手动再初始化一遍
     pruning_adaptor = model.model.pruning_adaptor
     with torch.no_grad():
-        torch.nn.init.xavier_uniform_(pruning_adaptor.q_proj.weight)
-        torch.nn.init.xavier_uniform_(pruning_adaptor.k_proj.weight)
-        torch.nn.init.xavier_uniform_(pruning_adaptor.v_proj.weight)
+        for block in pruning_adaptor.blocks:
+            for proj in (block.q_proj, block.k_vis, block.v_vis, block.k_txt, block.v_txt):
+                torch.nn.init.xavier_uniform_(proj.weight)
+
         torch.nn.init.zeros_(pruning_adaptor.out_proj.weight)
         torch.nn.init.zeros_(pruning_adaptor.out_proj.bias)
     logger.info(f"*** RLTR Keep Ratio is {model.model.keep_ratio}***")

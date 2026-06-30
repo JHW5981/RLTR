@@ -38,6 +38,34 @@ def set_vision_token_keep_ratio_on_policy(unwrapped_model: object, ratio: float)
     return False
 
 
+def configure_pruning_adaptor_only_training(model: object, enabled: bool = True) -> bool:
+    """Freeze backbone and train only ``pruning_adaptor`` (same policy as GRPOTrainer)."""
+    if not enabled:
+        return False
+
+    core = getattr(model, "model", None)
+    if core is None or getattr(core, "pruning_adaptor", None) is None:
+        return False
+
+    trainable = 0
+    frozen = 0
+    for name, param in model.named_parameters():
+        train_adaptor = "pruning_adaptor" in name
+        param.requires_grad = train_adaptor
+        if train_adaptor:
+            trainable += param.numel()
+        else:
+            frozen += param.numel()
+
+    core._pruning_adaptor_sft_train = True
+    logger.info(
+        "Pruning-adaptor-only training: trainable=%s frozen=%s parameters.",
+        f"{trainable:,}",
+        f"{frozen:,}",
+    )
+    return True
+
+
 def _maybe_set_vision_token_keep_ratio(model: object, model_args: ModelConfig) -> None:
     """Override `keep_ratio` on the inner multimodal backbone when configuring from YAML."""
     kr = getattr(model_args, "vision_token_keep_ratio", None)
@@ -132,6 +160,7 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
         )
         model.config.text_config.use_cache = False if training_args.gradient_checkpointing else True
     elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3.5模型
+        from models.rltrqwen3_vl.configuration_rltrqwen3_vl import RLTRQwen3VLConfig
         from models.rltrqwen3_vl.modeling_rltrqwen3_vl import RLTRQwen3VLForConditionalGeneration
         torch_dtype = (
             model_args.dtype if model_args.dtype in ["auto", None] else getattr(torch, model_args.dtype)
@@ -143,8 +172,16 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
             device_map=get_kbit_device_map() if quantization_config is not None else None,
             quantization_config=quantization_config,
         )
+        config = RLTRQwen3VLConfig.from_pretrained(
+            model_args.model_name_or_path,
+            trust_remote_code=model_args.trust_remote_code,
+        )
+        num_blocks = getattr(model_args, "pruning_adaptor_num_blocks", None)
+        if num_blocks is not None:
+            config.pruning_adaptor_num_blocks = int(num_blocks)
         model = RLTRQwen3VLForConditionalGeneration.from_pretrained(
             model_args.model_name_or_path,
+            config=config,
             **model_kwargs,
         )
     else:

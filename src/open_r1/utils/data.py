@@ -21,12 +21,10 @@ def get_dataset(args: ScriptArguments) -> DatasetDict:
     if args.dataset_name and not args.dataset_mixture:
         logger.info(f"Loading dataset: {args.dataset_name}")
         ds = datasets.load_dataset(
-            dataset_config.id,
-            dataset_config.config,
-            split=dataset_config.split,
+            args.dataset_name,
+            name=args.dataset_config,
+            split=args.dataset_train_split,
         )
-        if dataset_config.columns is not None:
-            ds = ds.select_columns(dataset_config.columns)
         return ds
     elif args.dataset_mixture:
         logger.info(f"Creating dataset mixture with {len(args.dataset_mixture.datasets)} datasets")

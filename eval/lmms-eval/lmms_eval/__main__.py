@@ -152,7 +152,7 @@ def parse_eval_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
         default="",
         help="Path to a yaml file specifying eval arguments. CLI arguments override YAML values.",
     )
-    parser.add_argument("--model", default="qwen3_vl_random", help="Name of model e.g. `hf`")
+    parser.add_argument("--model", default="rltrqwen3_vl", help="Name of model e.g. `hf`")
     parser.add_argument(
         "--tasks",
         default="mme",
@@ -160,7 +160,7 @@ def parse_eval_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     )
     parser.add_argument(
         "--model_args",
-        default="pretrained=/mnt/inaisfs/home/hbysci/sci_1/pretrained_weights/Qwen3-VL-2B-Instruct,random_keep_ratio=0.2,random_seed=42,attn_implementation=sdpa",
+        default="pretrained=/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-SFT/checkpoint-820,max_pixels=1003520,min_pixels=14112,attn_implementation=eager,interleave_visuals=False,ratio=0.2",
         help="String arguments for model, e.g. `pretrained=EleutherAI/pythia-160m,dtype=float32`",
     )
     parser.add_argument(

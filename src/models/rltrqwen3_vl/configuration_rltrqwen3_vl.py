@@ -72,7 +72,7 @@ class RLTRQwen3VLConfig(PreTrainedConfig):
     vision_start_token_id: int = 151652
     vision_end_token_id: int = 151653
     tie_word_embeddings: bool = False
-    
+    pruning_adaptor_num_blocks: int = 2
 
     def __post_init__(self, **kwargs):
         if isinstance(self.vision_config, dict):

@@ -7,9 +7,10 @@ an extra module trained with GRPO.
 Core algorithm
 --------------
 * **VisionZip saliency** – last vision-layer attention received per merged token.
-* **VisionTokenPruningAdaptor** – cross-attention delta on top of VisionZip logits;
-  Gumbel top-k (train) / deterministic top-k (eval) with Plackett-Luce log-prob.
-* **Training** – dropped visual tokens are masked as attention keys (sequence length unchanged).
+* **VisionTokenPruningAdaptor** – stacked blocks ``f(I)+g(T,f(I))`` on vision features,
+  then scalar delta on VisionZip logits; Gumbel top-k (train) / deterministic top-k (eval).
+* **Training** – dropped visual keys are down-weighted via ``softmax_with_policy`` on attention
+  weights (STAR-style), preserving STE gradients through the pruning adaptor.
 * **Inference (batch_size=1)** – prefill physically compacts the decoder sequence
   (embeddings, M-RoPE ids, DeepStack features, KV length).
 * **DeepStack** – enabled by default (same as random / visionzip); set
@@ -32,14 +33,19 @@ from transformers.processing_utils import Unpack
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     BaseModelOutputWithDeepstackFeatures,
     Qwen3VLForConditionalGeneration as _Qwen3VLForConditionalGeneration,
     Qwen3VLModel as _Qwen3VLModel,
     Qwen3VLModelOutputWithPast,
+    Qwen3VLTextAttention,
+    Qwen3VLTextDecoderLayer,
     Qwen3VLTextModel as _Qwen3VLTextModel,
     Qwen3VLVisionModel as _Qwen3VLVisionModel,
+    apply_rotary_pos_emb,
     apply_rotary_pos_emb_vision,
+    repeat_kv,
 )
 
 from .configuration_rltrqwen3_vl import RLTRQwen3VLConfig
@@ -56,6 +62,165 @@ def squash_pruning_logit_strength(
     return strong_at * torch.tanh(x)
 
 
+def straight_through_topk_keep(logits: torch.Tensor, k: int) -> torch.Tensor:
+    """Hard top-k keep mask with STE gradient through relaxed ``k * softmax(logits)``."""
+    num_vis = logits.shape[0]
+    k = max(1, min(k, num_vis))
+    _, selected_indices = torch.topk(logits, k, dim=0)
+    hard_keep = torch.zeros(num_vis, dtype=logits.dtype, device=logits.device)
+    hard_keep.scatter_(0, selected_indices, 1.0)
+    soft_keep = k * F.softmax(logits, dim=0)
+    return hard_keep - soft_keep.detach() + soft_keep
+
+
+def softmax_with_policy(attn_weights: torch.Tensor, policy: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Apply per-key keep policy on attention weights before softmax (STAR-style)."""
+    batch_size, _, _, key_len = attn_weights.shape
+    attn_policy = policy.reshape(batch_size, 1, 1, key_len).to(
+        device=attn_weights.device, dtype=torch.float32
+    )
+    eye = torch.eye(key_len, dtype=attn_policy.dtype, device=attn_policy.device).view(1, 1, key_len, key_len)
+    attn_policy = attn_policy + (1.0 - attn_policy) * eye
+
+    max_att = torch.max(attn_weights, dim=-1, keepdim=True).values
+    attn = attn_weights - max_att
+    attn = attn.to(torch.float32).exp() * attn_policy
+    attn = (attn + eps / key_len) / (attn.sum(dim=-1, keepdim=True) + eps)
+    return attn.to(dtype=attn_weights.dtype)
+
+
+def rltr_eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    adaptive_keep_policy: torch.Tensor | None = None,
+    **kwargs,
+):
+    key_states = repeat_kv(key, module.num_key_value_groups)
+    value_states = repeat_kv(value, module.num_key_value_groups)
+
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if attention_mask is not None:
+        if attention_mask.ndim == 2:
+            raise ValueError(
+                "RLTR policy attention expects a 4D additive causal mask, "
+                f"but got a 2D padding mask with shape {tuple(attention_mask.shape)}. "
+                "Ensure `_create_causal_mask_for_pruning` is used when visual pruning is active."
+            )
+        attn_weights = attn_weights + attention_mask
+
+    if adaptive_keep_policy is not None:
+        key_len = key_states.shape[-2]
+        # Always pad+slice (no Python branch) so checkpoint recompute matches forward.
+        policy = F.pad(
+            adaptive_keep_policy,
+            (0, max(0, key_len - adaptive_keep_policy.shape[-1])),
+            value=1.0,
+        )[..., :key_len]
+        attn_weights = softmax_with_policy(attn_weights, policy)
+        # Dropout breaks gradient checkpointing (random mask); skip on policy path.
+        attn_output = torch.matmul(attn_weights, value_states)
+    else:
+        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+        attn_weights = F.dropout(attn_weights, p=dropout, training=module.training)
+        attn_output = torch.matmul(attn_weights, value_states)
+
+    attn_output = attn_output.transpose(1, 2).contiguous()
+    return attn_output, None
+
+
+class RLTRTextAttention(Qwen3VLTextAttention):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None,
+        past_key_values: Cache | None = None,
+        adaptive_keep_policy: torch.Tensor | None = None,
+        **kwargs: Unpack[FlashAttentionKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+        cos, sin = position_embeddings
+        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+        if past_key_values is not None:
+            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+
+        if adaptive_keep_policy is not None:
+            attention_interface = rltr_eager_attention_forward
+        else:
+            from transformers.models.qwen3_vl.modeling_qwen3_vl import eager_attention_forward
+
+            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
+
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if adaptive_keep_policy is not None else (0.0 if not self.training else self.attention_dropout),
+            scaling=self.scaling,
+            adaptive_keep_policy=adaptive_keep_policy,
+            **kwargs,
+        )
+
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+
+class RLTRTextDecoderLayer(Qwen3VLTextDecoderLayer):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        use_cache: bool | None = False,
+        adaptive_keep_policy: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            position_embeddings=position_embeddings,
+            adaptive_keep_policy=adaptive_keep_policy,
+            **kwargs,
+        )
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states
+
+
+def _patch_rltr_text_decoder_layers(text_model: nn.Module) -> None:
+    for layer in text_model.layers:
+        layer.__class__ = RLTRTextDecoderLayer
+        layer.self_attn.__class__ = RLTRTextAttention
+
+
 def _get_attr(obj, name: str, default):
     val = getattr(obj, name, None)
     if val is None:
@@ -66,21 +231,16 @@ def _get_attr(obj, name: str, default):
 
 
 def _create_causal_mask_for_pruning(config, inputs_embeds, attention_mask, past_key_values, position_ids):
-    """Materialize a 4-D causal mask when sdpa would otherwise return None."""
-    mask = create_causal_mask(
-        config=config,
-        inputs_embeds=inputs_embeds,
-        attention_mask=attention_mask,
-        past_key_values=past_key_values,
-        position_ids=position_ids,
-    )
-    if mask is not None:
-        return mask
+    """Materialize a 4-D additive causal mask for eager policy attention.
 
+    With ``flash_attention_2``, ``create_causal_mask`` may return a 2-D padding
+    mask (for FA2 seq_lens) instead of a 4-D additive mask. Policy attention
+    always uses eager matmul, so we must build the eager 4-D mask here.
+    """
     saved_impl = config._attn_implementation
     config._attn_implementation = "eager"
     try:
-        return create_causal_mask(
+        mask = create_causal_mask(
             config=config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -89,6 +249,14 @@ def _create_causal_mask_for_pruning(config, inputs_embeds, attention_mask, past_
         )
     finally:
         config._attn_implementation = saved_impl
+
+    if mask is not None and getattr(mask, "ndim", 0) == 4:
+        return mask
+
+    raise RuntimeError(
+        "RLTR pruning requires a 4D causal attention mask for eager policy attention, "
+        f"but got shape {None if mask is None else tuple(mask.shape)}."
+    )
 
 
 def _should_physical_drop(
@@ -155,48 +323,100 @@ def _compact_prefill_for_inference(
     )
 
 
+class PruningAdaptorBlock(nn.Module):
+    """Single block: ``f(I) + g(T, f(I))`` with vision self-attn ``f`` and text cross-attn ``g``."""
+
+    def __init__(self, in_dim: int, text_dim: int, num_heads: int, bottleneck_dim: int):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = bottleneck_dim // num_heads
+        self.bottleneck_dim = self.head_dim * num_heads
+        self.scale = self.head_dim ** -0.5
+
+        self.q_proj = nn.Linear(in_dim, self.bottleneck_dim, bias=False)
+        self.k_vis = nn.Linear(in_dim, self.bottleneck_dim, bias=False)
+        self.v_vis = nn.Linear(in_dim, self.bottleneck_dim, bias=False)
+        self.k_txt = nn.Linear(text_dim, self.bottleneck_dim, bias=False)
+        self.v_txt = nn.Linear(text_dim, self.bottleneck_dim, bias=False)
+
+    def _attn(self, q, ctx_embeds, k_proj, v_proj):
+        n_q, n_ctx = q.shape[0], ctx_embeds.shape[0]
+        q = q.view(n_q, self.num_heads, self.head_dim).transpose(0, 1)
+        k = k_proj(ctx_embeds).view(n_ctx, self.num_heads, self.head_dim).transpose(0, 1)
+        v = v_proj(ctx_embeds).view(n_ctx, self.num_heads, self.head_dim).transpose(0, 1)
+        attn = F.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        out = torch.matmul(attn, v)
+        return out.transpose(0, 1).contiguous().view(n_q, self.bottleneck_dim)
+
+    def forward(self, vision_feats: torch.Tensor, text_embeds: torch.Tensor) -> torch.Tensor:
+        q = self.q_proj(vision_feats)
+        f_i = self._attn(q, vision_feats, self.k_vis, self.v_vis)
+        if text_embeds.shape[0] > 0:
+            g_out = self._attn(f_i, text_embeds, self.k_txt, self.v_txt)
+        else:
+            g_out = torch.zeros_like(f_i)
+        return f_i + g_out
+
+
 class VisionTokenPruningAdaptor(nn.Module):
     """
-    Predict per-visual-token keep logits (adaptor_delta) from full multimodal embeddings.
-    Final score = visionzip_logit + adaptor_delta; selection via Gumbel top-k (train) or top-k (eval).
-    """
+    堆叠 BLOCK 的文本引导剪枝 adaptor。
 
-    def __init__(self, hidden_size: int, num_heads: int = 4, bottleneck_dim: int = 256):
+    每个 BLOCK（输入视觉特征 I、文本 T）::
+
+        block_out = f(I) + g(T, f(I))
+
+    - f: 视觉自注意力 (V→V)
+    - g: 以 f(I) 的 query 对文本做交叉注意力 (V→T)
+  """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_blocks: int = 2,
+        num_heads: int = 4,
+        bottleneck_dim: int = 256,
+    ):
         super().__init__()
-        self.hidden_size = hidden_size
+        self.num_blocks = num_blocks
         self.num_heads = num_heads
         self.head_dim = bottleneck_dim // num_heads
         self.bottleneck_dim = self.head_dim * num_heads
 
-        self.q_proj = nn.Linear(hidden_size, self.bottleneck_dim, bias=False)
-        self.k_proj = nn.Linear(hidden_size, self.bottleneck_dim, bias=False)
-        self.v_proj = nn.Linear(hidden_size, self.bottleneck_dim, bias=False)
+        blocks = []
+        in_dim = hidden_size
+        for _ in range(num_blocks):
+            blocks.append(PruningAdaptorBlock(in_dim, hidden_size, num_heads, bottleneck_dim))
+            in_dim = self.bottleneck_dim
+        self.blocks = nn.ModuleList(blocks)
+
         self.out_proj = nn.Linear(self.bottleneck_dim, 1, bias=True)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-    def forward(self, inputs_embeds: torch.Tensor, image_token_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        image_token_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         all_deltas = []
         for b in range(inputs_embeds.shape[0]):
-            mask_b = image_token_mask[b]
-            vision_embeds = inputs_embeds[b][mask_b]
-            all_embeds = inputs_embeds[b]
-            num_vis = vision_embeds.shape[0]
-            if num_vis == 0:
+            vis_mask = image_token_mask[b]
+            vision_embeds = inputs_embeds[b][vis_mask]
+            if vision_embeds.shape[0] == 0:
                 continue
 
-            seq_len = all_embeds.shape[0]
-            q = self.q_proj(vision_embeds).view(num_vis, self.num_heads, self.head_dim).transpose(0, 1)
-            k = self.k_proj(all_embeds).view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
-            v = self.v_proj(all_embeds).view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
+            txt_mask = ~vis_mask
+            if attention_mask is not None:
+                txt_mask = txt_mask & attention_mask[b].bool()
+            text_embeds = inputs_embeds[b][txt_mask]
 
-            scale = self.head_dim**-0.5
-            attn_weights = torch.matmul(q, k.transpose(-2, -1)) * scale
-            attn_weights = F.softmax(attn_weights, dim=-1)
-            attn_out = torch.matmul(attn_weights, v)
-            attn_out = attn_out.transpose(0, 1).contiguous().view(num_vis, self.bottleneck_dim)
+            h = vision_embeds
+            for block in self.blocks:
+                h = block(h, text_embeds)
 
-            delta = squash_pruning_logit_strength(self.out_proj(attn_out).squeeze(-1))
+            delta = squash_pruning_logit_strength(self.out_proj(h).squeeze(-1))
             all_deltas.append(delta)
 
         return torch.cat(all_deltas, dim=0)
@@ -208,6 +428,7 @@ class VisionTokenPruningAdaptor(nn.Module):
         keep_ratio: float,
         num_vis_per_sample: list[int],
         training: bool = True,
+        use_ste: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         logits = visionzip_logits + adaptor_delta
         logit_splits = torch.split(logits, [i // 4 for i in num_vis_per_sample])
@@ -217,21 +438,25 @@ class VisionTokenPruningAdaptor(nn.Module):
             num_vis = logits_b.shape[0]
             k = max(1, int(num_vis * keep_ratio))
 
-            if training:
+            if use_ste:
+                # SFT: forward = hard top-k, backward = relaxed softmax surrogate.
+                mask_b = straight_through_topk_keep(logits_b, k)
+                log_prob_b = torch.tensor(0.0, device=logits_b.device)
+            elif training:
                 gumbel_noise = -torch.log(-torch.log(torch.rand_like(logits_b).clamp(min=1e-8)))
                 perturbed = logits_b + gumbel_noise
-            else:
-                perturbed = logits_b
+                _, selected_indices = torch.topk(perturbed, k, dim=0)
+                selected_indices_sorted, _ = torch.sort(selected_indices)
 
-            _, selected_indices = torch.topk(perturbed, k, dim=0)
-            selected_indices_sorted, _ = torch.sort(selected_indices)
-
-            mask_b = torch.zeros(num_vis, dtype=torch.bool, device=logits_b.device)
-            mask_b[selected_indices_sorted] = True
-
-            if training:
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=logits_b.device)
+                mask_b[selected_indices_sorted] = True
                 log_prob_b = self._plackett_luce_log_prob(logits_b, selected_indices_sorted)
             else:
+                _, selected_indices = torch.topk(logits_b, k, dim=0)
+                selected_indices_sorted, _ = torch.sort(selected_indices)
+
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=logits_b.device)
+                mask_b[selected_indices_sorted] = True
                 log_prob_b = torch.tensor(0.0, device=logits_b.device)
 
             all_masks.append(mask_b)
@@ -352,10 +577,10 @@ class RLTRTextModel(_Qwen3VLTextModel):
         deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
             DeepStack features from the vision tower; one tensor per injection layer,
             each of shape `(num_visual_tokens, hidden_size)`.
-        visual_mask (`torch.BoolTensor` of shape `(batch_size, seqlen)`, *optional*):
-            True at visual positions that are *kept*. During **training**, dropped visual
-            positions are masked out as attention keys. During **inference** with
-            batch_size=1, compaction happens in `RLTRQwen3VLModel.forward` instead.
+        visual_mask (`torch.BoolTensor` or float STE tensor of shape `(batch_size, seqlen)`, *optional*):
+            Per-position keep strength for visual tokens. Non-visual positions are ignored.
+            During training, converted to an adaptive keep policy and applied on attention
+            weights (STAR-style ``softmax_with_policy``).
         image_token_mask (`torch.BoolTensor` of shape `(batch_size, seqlen)`, *optional*):
             True at image placeholder positions.
         """
@@ -396,7 +621,12 @@ class RLTRTextModel(_Qwen3VLTextModel):
                 position_ids=text_position_ids,
             )
 
-        attention_mask = self._apply_rltr_drop(attention_mask, visual_mask, image_token_mask)
+        adaptive_keep_policy = None
+        if needs_visual_drop:
+            seq_len = int(inputs_embeds.shape[1])
+            adaptive_keep_policy = self._build_adaptive_keep_policy(
+                visual_mask, image_token_mask, seq_len
+            )
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
@@ -408,6 +638,7 @@ class RLTRTextModel(_Qwen3VLTextModel):
                 position_ids=text_position_ids,
                 past_key_values=past_key_values,
                 position_embeddings=position_embeddings,
+                adaptive_keep_policy=adaptive_keep_policy,
                 **kwargs,
             )
 
@@ -420,42 +651,32 @@ class RLTRTextModel(_Qwen3VLTextModel):
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
 
     @staticmethod
-    def _apply_rltr_drop(attention_mask, visual_mask, image_token_mask):
-        if visual_mask is None or image_token_mask is None or not isinstance(attention_mask, torch.Tensor):
-            return attention_mask
+    def _align_visual_masks_for_attn(vm: torch.Tensor, im: torch.Tensor, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        seq_vm = vm.shape[1]
+        if seq_vm < seq_len:
+            pad = seq_len - seq_vm
+            vm_pad = 0.0 if vm.dtype != torch.bool else False
+            vm = F.pad(vm, (0, pad), value=vm_pad)
+            im = F.pad(im, (0, pad), value=False)
+        elif seq_vm > seq_len:
+            vm, im = vm[:, :seq_len], im[:, :seq_len]
+        return vm, im
 
-        vm = visual_mask.to(device=attention_mask.device, dtype=torch.bool)
-        im = image_token_mask.to(device=attention_mask.device, dtype=torch.bool)
-        if vm.shape != im.shape or vm.shape[0] != attention_mask.shape[0]:
-            return attention_mask
+    @staticmethod
+    def _build_adaptive_keep_policy(
+        visual_mask: torch.Tensor,
+        image_token_mask: torch.Tensor,
+        seq_len: int,
+    ) -> torch.Tensor:
+        """Map visual keep mask to per-key policy in [0, 1]; non-visual keys stay at 1."""
+        vm = visual_mask
+        im = image_token_mask.to(dtype=torch.bool, device=visual_mask.device)
+        vm, im = RLTRTextModel._align_visual_masks_for_attn(vm, im, seq_len)
 
-        if attention_mask.dim() == 4:
-            seq_kv = attention_mask.shape[-1]
-            seq_vm = vm.shape[1]
-            if seq_vm < seq_kv:
-                pad = seq_kv - seq_vm
-                vm = F.pad(vm, (0, pad), value=False)
-                im = F.pad(im, (0, pad), value=False)
-            elif seq_vm > seq_kv:
-                vm, im = vm[:, :seq_kv], im[:, :seq_kv]
-            dropped_image_keys = im & (~vm)
-            min_val = torch.finfo(attention_mask.dtype).min
-            block_keys = dropped_image_keys[:, None, None, :].expand_as(attention_mask)
-            return attention_mask.masked_fill(block_keys, min_val)
-
-        if attention_mask.dim() == 2:
-            seq_attn = attention_mask.shape[1]
-            seq_vm = vm.shape[1]
-            if seq_vm < seq_attn:
-                pad = seq_attn - seq_vm
-                vm = F.pad(vm, (0, pad), value=False)
-                im = F.pad(im, (0, pad), value=False)
-            elif seq_vm > seq_attn:
-                vm, im = vm[:, :seq_attn], im[:, :seq_attn]
-            image_token_keep_mask = im & vm
-            return torch.where(im, image_token_keep_mask.to(attention_mask.dtype), attention_mask)
-
-        return attention_mask
+        policy_dtype = torch.float32 if vm.dtype == torch.bool else vm.dtype
+        policy = torch.ones(vm.shape[0], seq_len, device=vm.device, dtype=policy_dtype)
+        keep = vm.to(dtype=policy_dtype)
+        return torch.where(im, keep, policy)
 
 
 class RLTRQwen3VLModel(_Qwen3VLModel):
@@ -514,25 +735,33 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
         vision_output.pooler_output = torch.split(vision_output.pooler_output, split_sizes)
         return vision_output
 
-    def _compute_inference_visual_mask(
+    def _compute_pruning_visual_mask(
         self,
         input_ids: torch.LongTensor,
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor,
         image_token_bool: torch.BoolTensor,
+        training: bool,
     ) -> torch.Tensor:
         adaptor_delta, _ = self.compute_pruning_adaptor_delta(input_ids, pixel_values, image_grid_thw)
-        visionzip_logits = self.compute_visionzip_logits(pixel_values, image_grid_thw)
+        visionzip_logits = torch.zeros_like(adaptor_delta) # self.compute_visionzip_logits(pixel_values, image_grid_thw)
         num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()
+        use_ste = training and getattr(self, "_pruning_adaptor_sft_train", False)
 
         flat_mask, _ = self.pruning_adaptor.compute_mask(
             adaptor_delta,
             visionzip_logits,
             self.keep_ratio,
             num_vis_full,
-            training=False,
+            training=training,
+            use_ste=use_ste,
         )
-        visual_mask_rows = torch.zeros_like(image_token_bool, dtype=torch.bool)
+        mask_dtype = flat_mask.dtype
+        visual_mask_rows = torch.zeros(
+            image_token_bool.shape,
+            dtype=mask_dtype,
+            device=image_token_bool.device,
+        )
         per_sample_masks = torch.split(flat_mask, [i // 4 for i in num_vis_full])
         for j in range(input_ids.size(0)):
             visual_mask_rows[j, image_token_bool[j]] = per_sample_masks[j]
@@ -578,9 +807,13 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
 
             if getattr(self, "_pruning_masks_from_trainer", False):
                 pass  # visual_mask already set by GRPO trainer
+            elif self.training and getattr(self, "_pruning_adaptor_sft_train", False):
+                self.visual_mask = self._compute_pruning_visual_mask(
+                    input_ids, pixel_values, image_grid_thw, image_token_bool, training=True
+                )
             elif not self.training:
-                self.visual_mask = self._compute_inference_visual_mask(
-                    input_ids, pixel_values, image_grid_thw, image_token_bool
+                self.visual_mask = self._compute_pruning_visual_mask(
+                    input_ids, pixel_values, image_grid_thw, image_token_bool, training=False
                 )
         else:
             cache_len = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -700,16 +933,19 @@ class RLTRQwen3VLForConditionalGeneration(_Qwen3VLForConditionalGeneration):
         self.model.__class__ = RLTRQwen3VLModel
         self.model.visual.__class__ = RLTRVisionModel
         self.model.language_model.__class__ = RLTRTextModel
+        _patch_rltr_text_decoder_layers(self.model.language_model)
 
         if not hasattr(self.model, "pruning_adaptor"):
             self.model.pruning_adaptor = VisionTokenPruningAdaptor(
                 hidden_size=config.text_config.hidden_size,
+                num_blocks=int(_get_attr(config, "pruning_adaptor_num_blocks", 2)),
                 num_heads=4,
                 bottleneck_dim=256,
             )
 
         self.model.keep_ratio = float(_get_attr(config, "vision_token_keep_ratio", DEFAULT_KEEP_RATIO))
         self.model._pruning_masks_from_trainer = False
+        self.model._pruning_adaptor_sft_train = False
         self.model.visual_mask = None
         self.model.image_token_mask = None
         self.model.rltr_physical_drop_inference = bool(
@@ -721,5 +957,6 @@ class RLTRQwen3VLForConditionalGeneration(_Qwen3VLForConditionalGeneration):
 __all__ = [
     "RLTRQwen3VLForConditionalGeneration",
     "RLTRQwen3VLModel",
+    "PruningAdaptorBlock",
     "VisionTokenPruningAdaptor",
 ]

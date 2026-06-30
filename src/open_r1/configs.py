@@ -74,6 +74,20 @@ class ScriptArguments(trl.ScriptArguments):
         default=None,
         metadata={"help": "Configuration for creating dataset mixtures with advanced options like shuffling."},
     )
+    dataset_prompt_column: str = field(
+        default="prompt",
+        metadata={"help": "Column to use as prompts for training."},
+    )
+    dataset_map_num_proc: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Parallel worker processes for HuggingFace `datasets.map` when building GRPO VL prompts "
+                "(image resize, bbox draw). None or 1: single-process sequential (default). "
+                "Integer > 1 sets `map(num_proc=...)`. Uses multiprocessing, not threads; uses more RAM."
+            )
+        },
+    )
 
     def __post_init__(self):
         if self.dataset_name is None and self.dataset_mixture is None:
@@ -154,6 +168,15 @@ class RLTRModelConfig(trl.ModelConfig):
         default=1003520,
         metadata={"help": "Maximum number of image pixels for Qwen3-VL processor. Passed to RLTRQwen3VLProcessor.from_pretrained."},
     )
+    pruning_adaptor_num_blocks: int = field(
+        default=2,
+        metadata={
+            "help": (
+                "Number of stacked pruning-adaptor blocks. Each block computes "
+                "f(I) + g(T, f(I)) with vision self-attention f and text cross-attention g."
+            )
+        },
+    )
 
     def __post_init__(self):
         super().__post_init__()
@@ -231,7 +254,9 @@ class GRPOConfig(trl.GRPOConfig):
     )
     use_pruning_adaptor_grpo: bool = field(
         default=True,
-        metadata={"help": "Whether to use the pruning adaptor for GRPO."},
+        metadata={
+            "help": "If True, freeze backbone and train only pruning_adaptor (SFT and GRPO)."
+        },
     )
 
 
@@ -273,6 +298,17 @@ class SFTConfig(trl.SFTConfig):
         metadata={"help": ("The group to store runs under.")},
     )
 
+    # 新加的参数
+    mode: str = field(
+        default="from_local_qwen3vl",
+        metadata={"help": "The mode to use for the model. Possible values: 'from_auto', 'from_local_qwen3_5'."},
+    )
+    use_pruning_adaptor_grpo: bool = field(
+        default=True,
+        metadata={
+            "help": "If True, freeze backbone and train only pruning_adaptor (SFT and GRPO)."
+        },
+    )
 
 @dataclass
 class GRPOScriptArguments(ScriptArguments):
@@ -356,21 +392,6 @@ class GRPOScriptArguments(ScriptArguments):
         default=2,
         metadata={
             "help": "Number of parallel E2B code executions per process. Default of 2 is suitable for the Free Hobby tier of E2B with 8 GPUs used for training."
-        },
-    )
-
-    dataset_prompt_column: str = field(
-        default="prompt",
-        metadata={"help": "Column to use as prompts for training."},
-    )
-    dataset_map_num_proc: Optional[int] = field(
-        default=None,
-        metadata={
-            "help": (
-                "Parallel worker processes for HuggingFace `datasets.map` when building GRPO VL prompts "
-                "(image resize, bbox draw). None or 1: single-process sequential (default). "
-                "Integer > 1 sets `map(num_proc=...)`. Uses multiprocessing, not threads; uses more RAM."
-            )
         },
     )
 
