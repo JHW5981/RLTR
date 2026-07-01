@@ -309,6 +309,10 @@ class SFTConfig(trl.SFTConfig):
             "help": "If True, freeze backbone and train only pruning_adaptor (SFT and GRPO)."
         },
     )
+    assistant_only_loss: bool = field(
+        default=True,
+        metadata={"help": "If True, only train the assistant model."},
+    )
 
 @dataclass
 class GRPOScriptArguments(ScriptArguments):
