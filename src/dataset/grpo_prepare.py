@@ -15,7 +15,7 @@ from open_r1.utils import get_dataset
 
 def _keep_prompt_columns_only(dataset):
     """Drop raw image / bbox columns after prompts are built to avoid PIL decode in DataLoader."""
-    keep = {"prompts", "answer"}
+    keep = {"prompts", "answer", "bbox", "image_size"}
     remove = [name for name in dataset.column_names if name not in keep]
     if remove:
         dataset = dataset.remove_columns(remove)

@@ -81,7 +81,7 @@ def main(script_args, training_args, model_args):
     pruning_adaptor = model.model.pruning_adaptor
     with torch.no_grad():
         for block in pruning_adaptor.blocks:
-            for proj in (block.q_proj, block.k_vis, block.v_vis, block.k_txt, block.v_txt):
+            for proj in (block.self_q, block.self_k, block.self_v, block.cross_k, block.cross_v):
                 torch.nn.init.xavier_uniform_(proj.weight)
 
         torch.nn.init.zeros_(pruning_adaptor.out_proj.weight)

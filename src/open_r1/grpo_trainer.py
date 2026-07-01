@@ -411,7 +411,7 @@ class GRPOTrainer(Trainer):
         # Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
             # Images live inside `prompts` as JPEG bytes; do not keep `image` (HF Image decode is slow).
-            self._signature_columns = ["prompts", "answer"]
+            self._signature_columns = ["prompts", "answer", "bbox", "image_size"]
 
     # This method overrides `Trainer.get_train_dataloader` to support our custom batching strategy.
     # Instead of returning a standard per-step batch (i.e., `per_device_batch_size), our dataloader loads an
@@ -848,7 +848,38 @@ class GRPOTrainer(Trainer):
 
         completions_text = self.processing_class.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
         rewards_per_func = self._calculate_rewards(inputs, completions_text, completion_ids_list)
-        rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
+       
+        answer_rewards = (
+            rewards_per_func
+            * self.reward_weights.to(device).unsqueeze(0)
+        ).nansum(dim=1)
+        
+        bbox_iou_rewards = self._calculate_bbox_iou_rewards(
+            inputs=inputs,
+            visual_mask_rows=visual_mask_rows,
+            imb_full=imb_full,
+            image_grid_thw=image_grid_thw,
+            num_generations=self.num_generations,
+        )
+        
+        bbox_iou_rewards = gather(bbox_iou_rewards)
+        bbox_weight = getattr(self.args, "bbox_iou_reward_weight", 0.2)
+        
+        if self.accelerator.is_main_process:
+            if not hasattr(self, "_bbox_reward_debug_count"):
+                self._bbox_reward_debug_count = 0
+
+            if self._bbox_reward_debug_count < 10:
+                print(
+                    "[BBOX_REWARD_SHAPE]",
+                    "answer_rewards =", tuple(answer_rewards.shape),
+                    "bbox_iou_rewards =", tuple(bbox_iou_rewards.shape),
+                    "bbox_mean =", bbox_iou_rewards.float().mean().item(),
+                    flush=True,
+                )
+                self._bbox_reward_debug_count += 1
+            
+        rewards = answer_rewards + bbox_weight * bbox_iou_rewards
 
         mean_grouped_rewards = rewards.view(-1, self.num_generations).mean(dim=1)
         std_grouped_rewards = rewards.view(-1, self.num_generations).std(dim=1)
@@ -1221,3 +1252,204 @@ class GRPOTrainer(Trainer):
         )
 
         model_card.save(os.path.join(self.args.output_dir, "README.md"))
+
+    def _bbox_to_token_mask(
+        self,
+        bbox,
+        grid_h: int,
+        grid_w: int,
+        device,
+        image_size,
+    ) -> torch.Tensor:
+        """
+        将 RefCOCO / COCO bbox 映射到视觉 token 网格。
+
+        当前数据集 bbox 格式：
+            [x, y, width, height]
+
+        坐标单位：
+            像素坐标
+
+        image_size:
+            PIL Image.size，格式为 (width, height)
+        """
+        if bbox is None or image_size is None:
+            return torch.zeros(grid_h * grid_w, dtype=torch.bool, device=device)
+
+        if isinstance(bbox, torch.Tensor):
+            box = bbox.detach().float().cpu().tolist()
+        else:
+            box = bbox
+
+        # RefCOCO / COCO: [x, y, w, h]
+        x, y, w, h = box[:4]
+
+        img_w, img_h = image_size
+
+        x1 = float(x) / float(img_w)
+        y1 = float(y) / float(img_h)
+        x2 = (float(x) + float(w)) / float(img_w)
+        y2 = (float(y) + float(h)) / float(img_h)
+
+        x1 = max(0.0, min(1.0, x1))
+        y1 = max(0.0, min(1.0, y1))
+        x2 = max(0.0, min(1.0, x2))
+        y2 = max(0.0, min(1.0, y2))
+
+        xs = (torch.arange(grid_w, device=device).float() + 0.5) / grid_w
+        ys = (torch.arange(grid_h, device=device).float() + 0.5) / grid_h
+        yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+
+        mask = (xx >= x1) & (xx <= x2) & (yy >= y1) & (yy <= y2)
+        return mask.reshape(-1)
+
+    def _calculate_bbox_iou_rewards(
+        self,
+        inputs,
+        visual_mask_rows: torch.Tensor,
+        imb_full: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        num_generations: int,
+    ) -> torch.Tensor:
+        """
+        计算每个生成样本的 bbox IoU reward。
+
+        当前 RefCOCO 数据集 bbox 格式：
+            bbox = [x, y, width, height]
+
+        坐标单位：
+            像素坐标
+
+        reward 定义：
+            IoU(剪枝器保留的视觉 token 集合, bbox 覆盖的视觉 token 集合)
+
+        返回：
+            shape = [local_batch_size]
+        """
+        device = visual_mask_rows.device
+        rewards = []
+
+        local_batch_size = visual_mask_rows.size(0)
+
+        for row in range(local_batch_size):
+            # 1. 找到当前 row 对应的原始样本
+            src_idx = row // num_generations
+
+            if row < len(inputs):
+                sample = inputs[row]
+            else:
+                sample = inputs[src_idx]
+
+            bbox = sample.get("bbox", None)
+            image_size = sample.get("image_size", None)
+            image = sample.get("image", None)
+
+            # PIL Image.size = (width, height)
+            if image_size is None:
+                image_size = image.size if hasattr(image, "size") else None
+
+            if row < 4:
+                print(
+                    "[BBOX_INPUT_DEBUG]",
+                    "row=", row,
+                    "src_idx=", src_idx,
+                    "sample_keys=", list(sample.keys()) if hasattr(sample, "keys") else type(sample),
+                    "bbox_is_none=", bbox is None,
+                    "image_is_none=", image is None,
+                    "image_type=", type(image),
+                    "image_size=", image_size,
+                    flush=True,
+                )
+
+            if bbox is None or image_size is None:
+                rewards.append(torch.tensor(0.0, device=device))
+                continue
+            
+            # 2. 取当前样本的 image_grid_thw
+            if image_grid_thw.size(0) == local_batch_size:
+                grid = image_grid_thw[row]
+            else:
+                grid = image_grid_thw[src_idx]
+
+            raw_grid_h = int(grid[-2].item())
+            raw_grid_w = int(grid[-1].item())
+
+            # 3. 取剪枝器实际保留的视觉 token mask
+            vis_idx = imb_full[row]
+            kept_mask = visual_mask_rows[row, vis_idx].bool()
+
+            # 4. 根据 kept_mask 长度，推断 merge 后的视觉 token 网格
+            grid_h, grid_w = raw_grid_h, raw_grid_w
+
+            for merge_size in (1, 2, 4, 8):
+                if (
+                    raw_grid_h % merge_size == 0
+                    and raw_grid_w % merge_size == 0
+                    and (raw_grid_h // merge_size) * (raw_grid_w // merge_size) == kept_mask.numel()
+                ):
+                    grid_h = raw_grid_h // merge_size
+                    grid_w = raw_grid_w // merge_size
+                    break
+
+            # 5. 将 RefCOCO bbox: [x, y, width, height]
+            #    从像素坐标转换到归一化 xyxy
+            if isinstance(bbox, torch.Tensor):
+                box = bbox.detach().float().cpu().tolist()
+            else:
+                box = bbox
+
+            x, y, w, h = box[:4]
+
+            img_w, img_h = image_size
+
+            x1 = float(x) / float(img_w)
+            y1 = float(y) / float(img_h)
+            x2 = (float(x) + float(w)) / float(img_w)
+            y2 = (float(y) + float(h)) / float(img_h)
+
+            # clamp 到 [0, 1]
+            x1 = max(0.0, min(1.0, x1))
+            y1 = max(0.0, min(1.0, y1))
+            x2 = max(0.0, min(1.0, x2))
+            y2 = max(0.0, min(1.0, y2))
+
+            # 防御性处理，正常 xywh 不会出现 x2 < x1
+            if x2 < x1:
+                x1, x2 = x2, x1
+            if y2 < y1:
+                y1, y2 = y2, y1
+
+            # 6. 在 merge 后的 token 网格上生成 bbox_mask
+            # ------------------------------------------------------------
+            # 每个 token 用中心点判断是否落入 bbox。
+            # bbox_mask.shape = [grid_h * grid_w]
+            # 应该和 kept_mask.numel() 一致。
+            # ------------------------------------------------------------
+            xs = (torch.arange(grid_w, device=device).float() + 0.5) / grid_w
+            ys = (torch.arange(grid_h, device=device).float() + 0.5) / grid_h
+            yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+
+            bbox_mask = (
+                (xx >= x1)
+                & (xx <= x2)
+                & (yy >= y1)
+                & (yy <= y2)
+            ).reshape(-1)
+
+            # 7. 防止极端情况下长度不一致
+            n = min(kept_mask.numel(), bbox_mask.numel())
+            kept_mask = kept_mask[:n]
+            bbox_mask = bbox_mask[:n]
+
+            # 8. 计算 IoU
+            inter = (kept_mask & bbox_mask).sum().float()
+            union = (kept_mask | bbox_mask).sum().float()
+
+            if union.item() == 0:
+                reward = torch.tensor(0.0, device=device)
+            else:
+                reward = inter / union
+
+            rewards.append(reward)
+
+        return torch.stack(rewards)

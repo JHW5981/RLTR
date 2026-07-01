@@ -241,6 +241,10 @@ def _pil_image_to_arrow_value(image: Image) -> dict:
 def _make_conversation_refcoco(example: dict, prompt_column: str) -> dict:
     image_list = example["image"] if isinstance(example["image"], list) else [example["image"]]
     raw_bbox = example.get("bbox")
+    
+    first_image = _to_pil_image(image_list[0])
+    image_size = first_image.size
+    
     image_data = [
         _post_process_image(image_obj, _collect_boxes_for_image(raw_bbox, image_idx, len(image_list)))
         for image_idx, image_obj in enumerate(image_list)
@@ -258,7 +262,12 @@ def _make_conversation_refcoco(example: dict, prompt_column: str) -> dict:
             ],
         },
     ]
-    return {"prompts": prompts}
+    
+    return {
+        "prompts": prompts,
+        "bbox": raw_bbox,
+        "image_size": image_size,
+    }
 
 
 def _build_mix_norm_question(example: dict, prompt_column: str = "question") -> str:

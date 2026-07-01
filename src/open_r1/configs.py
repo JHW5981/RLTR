@@ -433,3 +433,8 @@ class GRPOScriptArguments(ScriptArguments):
         default=4096,
         metadata={"help": "Minimum number of characters in completion."},
     )
+
+    bbox_iou_reward_weight: float = field(
+        default=0.2,
+        metadata={"help": "Weight for bbox-token IoU reward in pruning GRPO."},
+    )

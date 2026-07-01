@@ -22,7 +22,7 @@ class RLTRQwen3VLProcessorKwargs(ProcessingKwargs, total=False):
     }
 
 
-@auto_docstring
+# @auto_docstring
 class RLTRQwen3VLProcessor(ProcessorMixin):
     def __init__(self, image_processor=None, tokenizer=None, video_processor=None, chat_template=None, **kwargs):
         self.image_token = "<|image_pad|>" if not hasattr(tokenizer, "image_token") else tokenizer.image_token
@@ -55,7 +55,7 @@ class RLTRQwen3VLProcessor(ProcessorMixin):
             else tokenizer.convert_tokens_to_ids(self.vision_end_token)
         )
 
-    @auto_docstring
+    # @auto_docstring
     def __call__(
         self,
         images: ImageInput = None,

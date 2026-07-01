@@ -75,18 +75,24 @@ def straight_through_topk_keep(logits: torch.Tensor, k: int) -> torch.Tensor:
     return hard_keep - soft_keep.detach() + soft_keep
 
 
-def softmax_with_policy(
-    attn_weights: torch.Tensor,
-    policy: torch.Tensor,
-    eps: float = 1e-6,
-    valid_query_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Apply per-key keep policy on attention weights before softmax (STAR-style)."""
-    batch_size, _, _, key_len = attn_weights.shape
+def softmax_with_policy(attn_weights: torch.Tensor, policy: torch.Tensor, eps: float = 1e-6, valid_query_mask: torch.Tensor | None = None,) -> torch.Tensor:
+    """Apply per-key keep policy on attention weights before softmax (STAR-style).
+
+    attn_weights: [batch, heads, q_len, key_len]
+    policy:       [batch, key_len]
+
+    Important: during generation decode, q_len can be 1 while key_len is the
+    full KV-cache length. The identity protection mask must therefore have
+    shape [1, 1, q_len, key_len], not [1, 1, key_len, key_len], otherwise
+    broadcasting expands q_len to key_len.
+    """
+    batch_size, _, q_len, key_len = attn_weights.shape
     attn_policy = policy.reshape(batch_size, 1, 1, key_len).to(
         device=attn_weights.device, dtype=torch.float32
     )
-    eye = torch.eye(key_len, dtype=attn_policy.dtype, device=attn_policy.device).view(1, 1, key_len, key_len)
+
+    eye = torch.eye(key_len, dtype=attn_policy.dtype, device=attn_policy.device)
+    eye = eye[-q_len:].view(1, 1, q_len, key_len)
     attn_policy = attn_policy + (1.0 - attn_policy) * eye
 
     scores = attn_weights.to(torch.float32)
@@ -848,6 +854,8 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         if inputs_embeds is None:
+            if input_ids is not None and input_ids.ndim == 1:
+                input_ids = input_ids.unsqueeze(-1)
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
         image_mask = None
