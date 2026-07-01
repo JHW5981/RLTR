@@ -248,7 +248,7 @@ echo "TOTAL TIME: $((ELAPSED / 3600))h $(((ELAPSED % 3600) / 60))m $((ELAPSED % 
 
 # Example:
 # bash scripts/train-sft.sh \
-#   --config-file recipes/RLTR_Qwen3VL_2B/sft/config_demo_sharegpt4v.yaml \
+#   --config-file /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/recipes/RLTR_Qwen3VL_2B/sft/config_demo_full_data.yaml \
 #   --accelerator ddp \
-#   --gpus 5 \
-#   --args "--vision_token_keep_ratio 0.4 --num_train_epochs 1 --run_name sft-lr-1e-4-ep-1-bk-4-keep-0.4"
+#   --gpus 4,5 \
+#   --args "--vision_token_keep_ratio 0.2 --num_train_epochs 1 --run_name sft-lr-1e-4-ep-1-bk-4-assist-only-arch-norm-res"
