@@ -159,7 +159,7 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
             **model_kwargs,
         )
         model.config.text_config.use_cache = False if training_args.gradient_checkpointing else True
-    elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3.5模型
+    elif training_args.mode == "from_local_qwen3vl": # 模型从我们自己的模型文件导入，Qwen3模型
         from models.rltrqwen3_vl.configuration_rltrqwen3_vl import RLTRQwen3VLConfig
         from models.rltrqwen3_vl.modeling_rltrqwen3_vl import RLTRQwen3VLForConditionalGeneration
         torch_dtype = (
