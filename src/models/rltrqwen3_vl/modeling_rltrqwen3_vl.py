@@ -6,9 +6,8 @@ an extra module trained with GRPO.
 
 Core algorithm
 --------------
-* **VisionZip saliency** – last vision-layer attention received per merged token.
-* **VisionTokenPruningAdaptor** – stacked blocks ``f(I)+g(T,f(I))`` on vision features,
-  then scalar delta on VisionZip logits; Gumbel top-k (train) / deterministic top-k (eval).
+* **VisionTokenPruningAdaptor** – stacked blocks produce per-token importance in ``(0, 1)`` via sigmoid;
+  Gumbel top-k (train) / deterministic top-k (eval) select tokens to keep.
 * **Training** – dropped visual keys are down-weighted via ``softmax_with_policy`` on attention
   weights (STAR-style), preserving STE gradients through the pruning adaptor.
 * **Inference (batch_size=1)** – prefill physically compacts the decoder sequence
@@ -19,6 +18,7 @@ Core algorithm
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional, Union
 
 import torch
@@ -42,6 +42,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLTextAttention,
     Qwen3VLTextDecoderLayer,
     Qwen3VLTextModel as _Qwen3VLTextModel,
+    Qwen3VLTextRMSNorm,
     Qwen3VLVisionModel as _Qwen3VLVisionModel,
     apply_rotary_pos_emb,
     apply_rotary_pos_emb_vision,
@@ -51,15 +52,16 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from .configuration_rltrqwen3_vl import RLTRQwen3VLConfig
 
 DEFAULT_KEEP_RATIO = 0.2
-PRUNING_LOGIT_STRONG_AT = 0.8
 
 
-def squash_pruning_logit_strength(
-    x: torch.Tensor,
-    strong_at: float = PRUNING_LOGIT_STRONG_AT,
-) -> torch.Tensor:
-    """Per-element map to (-strong_at, strong_at); large |x| saturates near ±strong_at."""
-    return strong_at * torch.tanh(x)
+def pruning_importance_scores(logits: torch.Tensor) -> torch.Tensor:
+    """Map adaptor logits to per-token keep importance in ``(0, 1)`` (higher = more important)."""
+    return torch.sigmoid(logits)
+
+
+def _importance_to_rank_logits(importance: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
+    """Invert sigmoid for Plackett-Luce / STE paths that expect unbounded ranking scores."""
+    return torch.logit(importance.clamp(min=eps, max=1 - eps))
 
 
 def straight_through_topk_keep(logits: torch.Tensor, k: int) -> torch.Tensor:
@@ -324,73 +326,89 @@ def _compact_prefill_for_inference(
 
 
 class PruningAdaptorBlock(nn.Module):
-    """Single block: ``f(I) + g(T, f(I))`` with vision self-attn ``f`` and text cross-attn ``g``."""
+    """Pre-RMSNorm vision self-attention + cross-attention to full input embeddings."""
 
-    def __init__(self, in_dim: int, text_dim: int, num_heads: int, bottleneck_dim: int):
+    def __init__(self, hidden_size: int, num_heads: int, rms_norm_eps: float = 1e-6):
         super().__init__()
+        if hidden_size % num_heads != 0:
+            raise ValueError(f"hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads}).")
         self.num_heads = num_heads
-        self.head_dim = bottleneck_dim // num_heads
-        self.bottleneck_dim = self.head_dim * num_heads
-        self.scale = self.head_dim ** -0.5
+        self.head_dim = hidden_size // num_heads
+        self.hidden_size = hidden_size
+        self.scale = self.head_dim**-0.5
 
-        self.q_proj = nn.Linear(in_dim, self.bottleneck_dim, bias=False)
-        self.k_vis = nn.Linear(in_dim, self.bottleneck_dim, bias=False)
-        self.v_vis = nn.Linear(in_dim, self.bottleneck_dim, bias=False)
-        self.k_txt = nn.Linear(text_dim, self.bottleneck_dim, bias=False)
-        self.v_txt = nn.Linear(text_dim, self.bottleneck_dim, bias=False)
+        self.norm_vis = Qwen3VLTextRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.norm_full = Qwen3VLTextRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.norm_cross_q = Qwen3VLTextRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.norm_out = Qwen3VLTextRMSNorm(hidden_size, eps=rms_norm_eps)
 
-    def _attn(self, q, ctx_embeds, k_proj, v_proj):
+        self.self_q = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.self_k = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.self_v = nn.Linear(hidden_size, hidden_size, bias=False)
+
+        self.cross_k = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.cross_v = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def _attn(self, q: torch.Tensor, ctx_embeds: torch.Tensor, k_proj: nn.Linear, v_proj: nn.Linear) -> torch.Tensor:
         n_q, n_ctx = q.shape[0], ctx_embeds.shape[0]
         q = q.view(n_q, self.num_heads, self.head_dim).transpose(0, 1)
         k = k_proj(ctx_embeds).view(n_ctx, self.num_heads, self.head_dim).transpose(0, 1)
         v = v_proj(ctx_embeds).view(n_ctx, self.num_heads, self.head_dim).transpose(0, 1)
         attn = F.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
         out = torch.matmul(attn, v)
-        return out.transpose(0, 1).contiguous().view(n_q, self.bottleneck_dim)
+        return out.transpose(0, 1).contiguous().view(n_q, self.hidden_size)
 
-    def forward(self, vision_feats: torch.Tensor, text_embeds: torch.Tensor) -> torch.Tensor:
-        q = self.q_proj(vision_feats)
-        f_i = self._attn(q, vision_feats, self.k_vis, self.v_vis)
-        if text_embeds.shape[0] > 0:
-            g_out = self._attn(f_i, text_embeds, self.k_txt, self.v_txt)
+    def forward(self, vision_feats: torch.Tensor, full_embeds: torch.Tensor) -> torch.Tensor:
+        vis = self.norm_vis(vision_feats)
+        self_out = self._attn(self.self_q(vis), vis, self.self_k, self.self_v)
+        if full_embeds.shape[0] > 0:
+            cross_out = self._attn(
+                self.norm_cross_q(self_out),
+                self.norm_full(full_embeds),
+                self.cross_k,
+                self.cross_v,
+            )
         else:
-            g_out = torch.zeros_like(f_i)
-        return f_i + g_out
+            cross_out = torch.zeros_like(self_out)
+        return self.norm_out(self_out + cross_out)
 
 
 class VisionTokenPruningAdaptor(nn.Module):
     """
     堆叠 BLOCK 的文本引导剪枝 adaptor。
 
-    每个 BLOCK（输入视觉特征 I、文本 T）::
+    每个 BLOCK（视觉特征 ``I``、完整序列 embedding ``S``）::
 
-        block_out = f(I) + g(T, f(I))
+        vis = RMSNorm(I)
+        self_out = SelfAttn(vis)
+        cross_out = CrossAttn(Q=RMSNorm(self_out), KV=RMSNorm(S))
+        block_out = RMSNorm(self_out + cross_out)
 
-    - f: 视觉自注意力 (V→V)
-    - g: 以 f(I) 的 query 对文本做交叉注意力 (V→T)
-  """
+    多个 BLOCK 之间使用残差：``h <- h + block(h, S)``。
+    """
 
     def __init__(
         self,
         hidden_size: int,
         num_blocks: int = 2,
         num_heads: int = 4,
-        bottleneck_dim: int = 256,
+        bottleneck_dim: int | None = None,
     ):
         super().__init__()
+        if bottleneck_dim is not None:
+            warnings.warn(
+                "VisionTokenPruningAdaptor.bottleneck_dim is deprecated and ignored; blocks now operate at hidden_size.",
+                stacklevel=2,
+            )
         self.num_blocks = num_blocks
+        self.hidden_size = hidden_size
         self.num_heads = num_heads
-        self.head_dim = bottleneck_dim // num_heads
-        self.bottleneck_dim = self.head_dim * num_heads
 
-        blocks = []
-        in_dim = hidden_size
-        for _ in range(num_blocks):
-            blocks.append(PruningAdaptorBlock(in_dim, hidden_size, num_heads, bottleneck_dim))
-            in_dim = self.bottleneck_dim
-        self.blocks = nn.ModuleList(blocks)
+        self.blocks = nn.ModuleList(
+            [PruningAdaptorBlock(hidden_size, num_heads) for _ in range(num_blocks)]
+        )
 
-        self.out_proj = nn.Linear(self.bottleneck_dim, 1, bias=True)
+        self.out_proj = nn.Linear(hidden_size, 1, bias=True)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
@@ -400,64 +418,62 @@ class VisionTokenPruningAdaptor(nn.Module):
         image_token_mask: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        all_deltas = []
+        all_importances = []
         for b in range(inputs_embeds.shape[0]):
             vis_mask = image_token_mask[b]
             vision_embeds = inputs_embeds[b][vis_mask]
             if vision_embeds.shape[0] == 0:
                 continue
 
-            txt_mask = ~vis_mask
+            full_embeds = inputs_embeds[b]
             if attention_mask is not None:
-                txt_mask = txt_mask & attention_mask[b].bool()
-            text_embeds = inputs_embeds[b][txt_mask]
+                full_embeds = full_embeds[attention_mask[b].bool()]
 
             h = vision_embeds
             for block in self.blocks:
-                h = block(h, text_embeds)
+                h = h + block(h, full_embeds)
 
-            delta = squash_pruning_logit_strength(self.out_proj(h).squeeze(-1))
-            all_deltas.append(delta)
+            importance = pruning_importance_scores(self.out_proj(h).squeeze(-1))
+            all_importances.append(importance)
 
-        return torch.cat(all_deltas, dim=0)
+        return torch.cat(all_importances, dim=0)
 
     def compute_mask(
         self,
-        adaptor_delta: torch.Tensor,
-        visionzip_logits: torch.Tensor,
+        importance: torch.Tensor,
         keep_ratio: float,
         num_vis_per_sample: list[int],
         training: bool = True,
         use_ste: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = visionzip_logits + adaptor_delta
-        logit_splits = torch.split(logits, [i // 4 for i in num_vis_per_sample])
+        importance_splits = torch.split(importance, [i // 4 for i in num_vis_per_sample])
 
         all_masks, all_log_probs = [], []
-        for logits_b in logit_splits:
-            num_vis = logits_b.shape[0]
+        for importance_b in importance_splits:
+            num_vis = importance_b.shape[0]
             k = max(1, int(num_vis * keep_ratio))
+            rank_logits_b = _importance_to_rank_logits(importance_b)
 
             if use_ste:
                 # SFT: forward = hard top-k, backward = relaxed softmax surrogate.
-                mask_b = straight_through_topk_keep(logits_b, k)
-                log_prob_b = torch.tensor(0.0, device=logits_b.device)
+                mask_b = straight_through_topk_keep(rank_logits_b, k)
+                log_prob_b = torch.tensor(0.0, device=importance_b.device)
             elif training:
-                gumbel_noise = -torch.log(-torch.log(torch.rand_like(logits_b).clamp(min=1e-8)))
-                perturbed = logits_b + gumbel_noise
+                gumbel_noise = -torch.log(-torch.log(torch.rand_like(rank_logits_b).clamp(min=1e-8)))
+                perturbed = rank_logits_b + gumbel_noise
                 _, selected_indices = torch.topk(perturbed, k, dim=0)
                 selected_indices_sorted, _ = torch.sort(selected_indices)
 
-                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=logits_b.device)
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
                 mask_b[selected_indices_sorted] = True
-                log_prob_b = self._plackett_luce_log_prob(logits_b, selected_indices_sorted)
+                log_prob_b = self._plackett_luce_log_prob(rank_logits_b, selected_indices_sorted)
             else:
-                _, selected_indices = torch.topk(logits_b, k, dim=0)
+                _, selected_indices = torch.topk(importance_b, k, dim=0)
                 selected_indices_sorted, _ = torch.sort(selected_indices)
 
-                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=logits_b.device)
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
                 mask_b[selected_indices_sorted] = True
-                log_prob_b = torch.tensor(0.0, device=logits_b.device)
+                log_prob_b = torch.tensor(0.0, device=importance_b.device)
 
             all_masks.append(mask_b)
             all_log_probs.append(log_prob_b)
@@ -698,27 +714,26 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_vecs)
         return inputs_embeds, image_mask[..., 0]
 
+    def compute_pruning_importance(
+        self,
+        input_ids: torch.LongTensor,
+        pixel_values: torch.FloatTensor,
+        image_grid_thw: torch.LongTensor | None = None,
+    ) -> tuple[torch.Tensor, torch.BoolTensor]:
+        """Build multimodal embeddings and run the pruning adaptor (used outside ``forward``, e.g. GRPO)."""
+        inputs_embeds, image_token_bool = self.build_inputs_embeds_for_pruning_policy(
+            input_ids, pixel_values, image_grid_thw
+        )
+        return self.pruning_adaptor(inputs_embeds, image_token_bool), image_token_bool
+
     def compute_pruning_adaptor_delta(
         self,
         input_ids: torch.LongTensor,
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor | None = None,
     ) -> tuple[torch.Tensor, torch.BoolTensor]:
-        inputs_embeds, image_token_bool = self.build_inputs_embeds_for_pruning_policy(
-            input_ids, pixel_values, image_grid_thw
-        )
-        return self.pruning_adaptor(inputs_embeds, image_token_bool), image_token_bool
-
-    @torch.no_grad()
-    def compute_visionzip_logits(
-        self,
-        pixel_values: torch.FloatTensor,
-        image_grid_thw: torch.LongTensor | None = None,
-    ) -> torch.Tensor:
-        image_outputs: BaseModelOutputWithDeepstackFeatures = self.get_image_features(
-            pixel_values, image_grid_thw, return_dict=True, visionzip_add_out=True
-        )
-        return squash_pruning_logit_strength(image_outputs.visonzip_attn_mean)
+        """Deprecated alias for :meth:`compute_pruning_importance`."""
+        return self.compute_pruning_importance(input_ids, pixel_values, image_grid_thw)
 
     def get_image_features(
         self,
@@ -737,20 +752,17 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
 
     def _compute_pruning_visual_mask(
         self,
-        input_ids: torch.LongTensor,
-        pixel_values: torch.FloatTensor,
+        inputs_embeds: torch.Tensor,
         image_grid_thw: torch.LongTensor,
         image_token_bool: torch.BoolTensor,
         training: bool,
     ) -> torch.Tensor:
-        adaptor_delta, _ = self.compute_pruning_adaptor_delta(input_ids, pixel_values, image_grid_thw)
-        visionzip_logits = torch.zeros_like(adaptor_delta) # self.compute_visionzip_logits(pixel_values, image_grid_thw)
+        importance = self.pruning_adaptor(inputs_embeds, image_token_bool)
         num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()
         use_ste = training and getattr(self, "_pruning_adaptor_sft_train", False)
 
         flat_mask, _ = self.pruning_adaptor.compute_mask(
-            adaptor_delta,
-            visionzip_logits,
+            importance,
             self.keep_ratio,
             num_vis_full,
             training=training,
@@ -763,7 +775,7 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             device=image_token_bool.device,
         )
         per_sample_masks = torch.split(flat_mask, [i // 4 for i in num_vis_full])
-        for j in range(input_ids.size(0)):
+        for j in range(inputs_embeds.size(0)):
             visual_mask_rows[j, image_token_bool[j]] = per_sample_masks[j]
         return visual_mask_rows
 
@@ -809,11 +821,11 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
                 pass  # visual_mask already set by GRPO trainer
             elif self.training and getattr(self, "_pruning_adaptor_sft_train", False):
                 self.visual_mask = self._compute_pruning_visual_mask(
-                    input_ids, pixel_values, image_grid_thw, image_token_bool, training=True
+                    inputs_embeds, image_grid_thw, image_token_bool, training=True
                 )
             elif not self.training:
                 self.visual_mask = self._compute_pruning_visual_mask(
-                    input_ids, pixel_values, image_grid_thw, image_token_bool, training=False
+                    inputs_embeds, image_grid_thw, image_token_bool, training=False
                 )
         else:
             cache_len = past_key_values.get_seq_length() if past_key_values is not None else 0
