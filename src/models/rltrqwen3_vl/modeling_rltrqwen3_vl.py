@@ -75,7 +75,12 @@ def straight_through_topk_keep(logits: torch.Tensor, k: int) -> torch.Tensor:
     return hard_keep - soft_keep.detach() + soft_keep
 
 
-def softmax_with_policy(attn_weights: torch.Tensor, policy: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+def softmax_with_policy(
+    attn_weights: torch.Tensor,
+    policy: torch.Tensor,
+    eps: float = 1e-6,
+    valid_query_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Apply per-key keep policy on attention weights before softmax (STAR-style)."""
     batch_size, _, _, key_len = attn_weights.shape
     attn_policy = policy.reshape(batch_size, 1, 1, key_len).to(
@@ -84,10 +89,20 @@ def softmax_with_policy(attn_weights: torch.Tensor, policy: torch.Tensor, eps: f
     eye = torch.eye(key_len, dtype=attn_policy.dtype, device=attn_policy.device).view(1, 1, key_len, key_len)
     attn_policy = attn_policy + (1.0 - attn_policy) * eye
 
-    max_att = torch.max(attn_weights, dim=-1, keepdim=True).values
-    attn = attn_weights - max_att
+    scores = attn_weights.to(torch.float32)
+    max_att = torch.max(scores, dim=-1, keepdim=True).values
+    if valid_query_mask is not None:
+        valid_query_mask = valid_query_mask.to(device=scores.device, dtype=torch.bool)
+        max_att = torch.where(valid_query_mask, max_att, torch.zeros_like(max_att))
+    max_att = torch.where(torch.isfinite(max_att), max_att, torch.zeros_like(max_att))
+    attn = scores - max_att
     attn = attn.to(torch.float32).exp() * attn_policy
-    attn = (attn + eps / key_len) / (attn.sum(dim=-1, keepdim=True) + eps)
+    if valid_query_mask is not None:
+        attn = torch.where(valid_query_mask, attn, torch.zeros_like(attn))
+    denom = attn.sum(dim=-1, keepdim=True)
+    attn = (attn + eps / key_len) / (denom + eps)
+    if valid_query_mask is not None:
+        attn = torch.where(valid_query_mask, attn, torch.zeros_like(attn))
     return attn.to(dtype=attn_weights.dtype)
 
 
@@ -113,7 +128,10 @@ def rltr_eager_attention_forward(
                 f"but got a 2D padding mask with shape {tuple(attention_mask.shape)}. "
                 "Ensure `_create_causal_mask_for_pruning` is used when visual pruning is active."
             )
+        valid_query_mask = (attention_mask == 0).any(dim=-1, keepdim=True)
         attn_weights = attn_weights + attention_mask
+    else:
+        valid_query_mask = None
 
     if adaptive_keep_policy is not None:
         key_len = key_states.shape[-2]
@@ -123,7 +141,7 @@ def rltr_eager_attention_forward(
             (0, max(0, key_len - adaptive_keep_policy.shape[-1])),
             value=1.0,
         )[..., :key_len]
-        attn_weights = softmax_with_policy(attn_weights, policy)
+        attn_weights = softmax_with_policy(attn_weights, policy, valid_query_mask=valid_query_mask)
         # Dropout breaks gradient checkpointing (random mask); skip on policy path.
         attn_output = torch.matmul(attn_weights, value_states)
     else:
@@ -354,7 +372,8 @@ class PruningAdaptorBlock(nn.Module):
         q = q.view(n_q, self.num_heads, self.head_dim).transpose(0, 1)
         k = k_proj(ctx_embeds).view(n_ctx, self.num_heads, self.head_dim).transpose(0, 1)
         v = v_proj(ctx_embeds).view(n_ctx, self.num_heads, self.head_dim).transpose(0, 1)
-        attn = F.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        attn_scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+        attn = F.softmax(attn_scores, dim=-1).to(v.dtype)
         out = torch.matmul(attn, v)
         return out.transpose(0, 1).contiguous().view(n_q, self.hidden_size)
 
@@ -758,6 +777,25 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
         training: bool,
     ) -> torch.Tensor:
         importance = self.pruning_adaptor(inputs_embeds, image_token_bool)
+        with torch.no_grad():
+            finite = torch.isfinite(importance)
+            finite_importance = importance[finite]
+            if finite_importance.numel() > 0:
+                self._rltr_last_pruning_stats = {
+                    "importance_finite_ratio": float(finite.float().mean().item()),
+                    "importance_min": float(finite_importance.min().item()),
+                    "importance_max": float(finite_importance.max().item()),
+                    "importance_mean": float(finite_importance.mean().item()),
+                    "importance_std": float(finite_importance.std(unbiased=False).item()),
+                }
+            else:
+                self._rltr_last_pruning_stats = {
+                    "importance_finite_ratio": 0.0,
+                    "importance_min": float("nan"),
+                    "importance_max": float("nan"),
+                    "importance_mean": float("nan"),
+                    "importance_std": float("nan"),
+                }
         num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()
         use_ste = training and getattr(self, "_pruning_adaptor_sft_train", False)
 
@@ -777,6 +815,19 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
         per_sample_masks = torch.split(flat_mask, [i // 4 for i in num_vis_full])
         for j in range(inputs_embeds.size(0)):
             visual_mask_rows[j, image_token_bool[j]] = per_sample_masks[j]
+        with torch.no_grad():
+            selected = visual_mask_rows[image_token_bool].detach().float()
+            stats = getattr(self, "_rltr_last_pruning_stats", {})
+            if selected.numel() > 0:
+                stats.update(
+                    {
+                        "mask_min": float(selected.min().item()),
+                        "mask_max": float(selected.max().item()),
+                        "mask_mean": float(selected.mean().item()),
+                        "mask_std": float(selected.std(unbiased=False).item()),
+                    }
+                )
+            self._rltr_last_pruning_stats = stats
         return visual_mask_rows
 
     def forward(

@@ -344,7 +344,8 @@ eval_strategy: steps
 eval_steps: 2040
 do_eval: true
 seed: 42
-use_liger_kernel: true
+use_liger_kernel: false
+loss_type: chunked_nll
 warmup_ratio: 0.1
 assistant_only_loss: true
 max_grad_norm: 1.0
