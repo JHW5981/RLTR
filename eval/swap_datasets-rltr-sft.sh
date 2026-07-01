@@ -17,7 +17,7 @@ export HF_DATASETS_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 unset HF_ENDPOINT
 
-PRETRAINED="/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-SFT/checkpoint-1230"
+PRETRAINED="/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-SFT/checkpoint-820"
 RESULTS_ROOT="/mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/eval/results/rltr-sft-results"
 
 # ---------------------------------------------------------------------------
