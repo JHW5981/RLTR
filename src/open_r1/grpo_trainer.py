@@ -1348,19 +1348,6 @@ class GRPOTrainer(Trainer):
             if image_size is None:
                 image_size = image.size if hasattr(image, "size") else None
 
-            if row < 4:
-                print(
-                    "[BBOX_INPUT_DEBUG]",
-                    "row=", row,
-                    "src_idx=", src_idx,
-                    "sample_keys=", list(sample.keys()) if hasattr(sample, "keys") else type(sample),
-                    "bbox_is_none=", bbox is None,
-                    "image_is_none=", image is None,
-                    "image_type=", type(image),
-                    "image_size=", image_size,
-                    flush=True,
-                )
-
             if bbox is None or image_size is None:
                 rewards.append(torch.tensor(0.0, device=device))
                 continue
