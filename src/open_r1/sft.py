@@ -42,7 +42,7 @@ import transformers
 from transformers import set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
-from dataset import prepare_sharegpt4v_sft_dataset
+from dataset.sft_prepare import prepare_sharegpt4v_sft_dataset, prepare_mixture_sft_dataset
 from open_r1.configs import RLTRModelConfig, ScriptArguments, SFTConfig
 from open_r1.utils import get_dataset, get_model, get_tokenizer
 from open_r1.utils.model_utils import configure_pruning_adaptor_only_training
@@ -90,7 +90,11 @@ def main(script_args, training_args, model_args):
     ######################################
     # Load dataset, tokenizer, and model #
     ######################################
-    if script_args.dataset_name and "sharegpt4v" in script_args.dataset_name.lower():
+    if getattr(script_args, "dataset_mixture", None) is not None:
+        dataset = prepare_mixture_sft_dataset(script_args, training_args, logger)
+        train_dataset = dataset["train"]
+        eval_dataset = dataset["test"]
+    elif script_args.dataset_name and "sharegpt4v" in script_args.dataset_name.lower():
         dataset = prepare_sharegpt4v_sft_dataset(script_args, training_args, logger)
         train_dataset = dataset["train"]
         eval_dataset = dataset["test"]

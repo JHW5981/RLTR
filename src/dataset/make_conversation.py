@@ -260,3 +260,172 @@ def _make_conversation_refcoco(example: dict, prompt_column: str) -> dict:
     ]
     return {"prompts": prompts}
 
+
+def _build_mix_norm_question(example: dict, prompt_column: str = "question") -> str:
+    """
+    Shared MIX_NORM prompt policy.
+
+    Used by:
+    - _make_conversation_auto_mix for GRPO
+    - convert_mix_norm_to_sft for SFT
+    """
+    question_raw = str(example.get(prompt_column, example.get("question", "")) or "").strip()
+
+    source = str(example.get("source", "") or "").lower()
+    sample_type = str(example.get("sample_type", "") or "").lower()
+    reward_type = str(example.get("reward_type", "") or "").lower()
+
+    if "docvqa" in source or "document" in sample_type:
+        return question_raw + "\nAnswer the question using a short word or phrase from the document."
+
+    if "aokvqa" in source or "reasoning_vqa" in sample_type:
+        return question_raw
+
+    if "chartqa" in source or "chart" in sample_type:
+        return question_raw
+
+    if "mathvista" in source or "math_reasoning" in sample_type:
+        return question_raw
+
+    if "llava" in source or "instruction_vqa" in sample_type:
+        return question_raw
+
+    if "sharegpt4v" in source or "long" in sample_type:
+        return question_raw if question_raw else "Please describe the image in detail."
+
+    if "caption" in sample_type or "caption" in reward_type:
+        return "Provide a one-sentence caption for the provided image."
+
+    if "refcoco" in source or "grounding" in sample_type:
+        return "Provide a short description for this region."
+
+    if "gqa" in source or "textvqa" in source or reward_type == "vqa_match":
+        return question_raw + "\nAnswer the question using a single word or phrase."
+
+    return question_raw
+
+
+def _mix_norm_get_answer(example: dict) -> str:
+    """Choose a single SFT/GRPO target from MIX_NORM fields."""
+    for key in ("answer", "fullAnswer"):
+        value = example.get(key)
+        if value is None:
+            continue
+        value = str(value).strip()
+        if value and value.lower() not in {"none", "nan", "null"}:
+            return value
+
+    answers = example.get("answers")
+    if isinstance(answers, (list, tuple)):
+        for value in answers:
+            if value is None:
+                continue
+            value = str(value).strip()
+            if value and value.lower() not in {"none", "nan", "null"}:
+                return value
+
+    return ""
+
+
+def _mix_norm_get_image_path(example: dict) -> str | None:
+    """Get absolute local image path from MIX_NORM fields."""
+    image_value = example.get("image_path") or example.get("image_uri")
+
+    if image_value is None or str(image_value).strip() == "":
+        return None
+
+    image_value = str(image_value).strip()
+    if image_value.startswith("file://"):
+        image_value = image_value[len("file://"):]
+
+    return image_value
+
+
+def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") -> dict:
+    """
+    Generic prompt builder for MIX_NORM_PATHIMG.
+
+    GRPO format:
+        prompts + question
+
+    The original answer column is kept by Dataset.map and used by reward funcs.
+    """
+    question = _build_mix_norm_question(example, prompt_column=prompt_column)
+    image_path = _mix_norm_get_image_path(example)
+
+    if image_path is None:
+        image_item = {"type": "image"}
+    else:
+        image_item = {"type": "image", "image": image_path}
+
+    prompts = [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "You are a helpful assistant."}],
+        },
+        {
+            "role": "user",
+            "content": [
+                image_item,
+                {"type": "text", "text": question},
+            ],
+        },
+    ]
+
+    return {
+        "prompts": prompts,
+        "question": question,
+    }
+
+
+def convert_mix_norm_to_sft(
+    example: dict,
+    prompt_column: str = "question",
+    system_prompt: str | None = None,
+) -> dict:
+    """
+    Convert MIX_NORM_PATHIMG row to TRL VLM SFT format.
+
+    SFT format:
+        messages + image
+
+    Important:
+    - messages only contain {"type": "image"} placeholder
+    - actual image path is stored in the separate "image" column
+    """
+    question = _build_mix_norm_question(example, prompt_column=prompt_column)
+    answer = _mix_norm_get_answer(example)
+    image_path = _mix_norm_get_image_path(example)
+
+    messages = []
+
+    if system_prompt:
+        messages.append(
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": system_prompt}],
+            }
+        )
+
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "image"},
+                {"type": "text", "text": question},
+            ],
+        }
+    )
+
+    messages.append(
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": answer}],
+        }
+    )
+
+    return {
+        "messages": messages,
+        "image": image_path,
+    }
+
