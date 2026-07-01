@@ -49,8 +49,8 @@ max_length: 2304
 max_steps: -1
 num_train_epochs: 1
 output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-SFT-BLOCK4-ASSIT-ONLY-ARCH-NORM-RES
-per_device_eval_batch_size: 5
-per_device_train_batch_size: 5
+per_device_eval_batch_size: 3
+per_device_train_batch_size: 3
 push_to_hub: false
 report_to:
   - wandb
@@ -67,3 +67,5 @@ seed: 42
 use_liger_kernel: true
 warmup_ratio: 0.1
 assistant_only_loss: true
+max_grad_norm: 1.0
+learning_rate: 2.0e-5
