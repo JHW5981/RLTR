@@ -9,5 +9,5 @@ eval/dust
 eval/results
 eval/VLMEvalKit
 eval/*.sh
-
-
+__pycache__/
+**/__pycache__/
