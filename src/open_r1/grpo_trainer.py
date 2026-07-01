@@ -776,22 +776,17 @@ class GRPOTrainer(Trainer):
         image_grid_thw_u = torch.stack([image_grid_thw[j] for j in range(0, b, g)], dim=0)
 
         vl_core = root.model
-        adaptor_delta_u, imb_u = vl_core.compute_pruning_adaptor_delta(
+        importance_u, imb_u = vl_core.compute_pruning_importance(
             input_ids_u, pixel_values_u, image_grid_thw_u
-        )
-
-        visionzip_logits = vl_core.compute_visionzip_logits(
-            pixel_values_u, image_grid_thw_u
         )
 
         # imb_u每个位置重复g次
         imb_full = imb_u.repeat_interleave(g, dim=0)
         visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
-        mask_log_probs = torch.zeros(b, device=device, dtype=adaptor_delta_u.dtype)
+        mask_log_probs = torch.zeros(b, device=device, dtype=importance_u.dtype)
         for gi in range(g):
             flat_mask, log_p = vl_core.pruning_adaptor.compute_mask(
-                adaptor_delta_u,
-                visionzip_logits,
+                importance_u,
                 vl_core.keep_ratio,
                 num_vis_u,
                 training=self.model.training,

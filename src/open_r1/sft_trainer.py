@@ -70,6 +70,109 @@ from trl.trainer.utils import (
 
 
 _CHUNKED_LM_HEAD_CHUNK_SIZE = 256
+_CHAT_TEMPLATES_DIR = Path(__file__).parent / "chat_templates"
+_QWEN3_VL_TRAINING_CHAT_TEMPLATE_PATH = _CHAT_TEMPLATES_DIR / "qwen3_vl_training.jinja"
+
+
+def resolve_training_chat_template(
+    processing_class: PreTrainedTokenizerBase | ProcessorMixin,
+) -> str | None:
+    """Return a training chat template with `{% generation %}` markers, or `None` if already present."""
+    template = getattr(processing_class, "chat_template", None) or ""
+    if isinstance(processing_class, ProcessorMixin) and not template:
+        template = getattr(processing_class.tokenizer, "chat_template", None) or ""
+    if "{% generation %}" in template:
+        return None
+
+    try:
+        return get_training_chat_template(processing_class)
+    except ValueError:
+        pass
+
+    if isinstance(processing_class, ProcessorMixin) and hasattr(processing_class, "image_token"):
+        if _QWEN3_VL_TRAINING_CHAT_TEMPLATE_PATH.is_file():
+            return _QWEN3_VL_TRAINING_CHAT_TEMPLATE_PATH.read_text(encoding="utf-8")
+
+    raise ValueError(
+        "You set `assistant_only_loss=True`, but the chat template is missing `{% generation %}` markers and no "
+        "supported training template was found. Add generation markers around assistant content in your chat "
+        "template, or use a supported Qwen3-VL chat template."
+    )
+
+
+def _expand_token_mask_for_vlm(
+    pre_ids: list[int],
+    pre_mask: list[int],
+    post_ids: list[int],
+    expandable_token_ids: set[int],
+) -> list[int]:
+    """Expand assistant masks when vision placeholder tokens are duplicated in the processor."""
+    expanded: list[int] = []
+    pi, po = 0, 0
+    while pi < len(pre_ids) and po < len(post_ids):
+        if pre_ids[pi] == post_ids[po]:
+            expanded.append(pre_mask[pi])
+            pi += 1
+            po += 1
+        elif pre_ids[pi] in expandable_token_ids and post_ids[po] in expandable_token_ids:
+            mask_val = pre_mask[pi]
+            while po < len(post_ids) and post_ids[po] in expandable_token_ids:
+                expanded.append(mask_val)
+                po += 1
+            pi += 1
+        else:
+            expanded.append(0)
+            po += 1
+    while po < len(post_ids):
+        expanded.append(0)
+        po += 1
+    return expanded
+
+
+def _compute_vlm_assistant_masks(
+    processor: ProcessorMixin,
+    messages: list[dict[str, Any]],
+    post_ids: list[int],
+    chat_template: str | None,
+) -> list[int]:
+    effective_template = chat_template or processor.chat_template
+    tokenizer = processor.tokenizer if isinstance(processor, ProcessorMixin) else processor
+    pre = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        return_dict=True,
+        return_assistant_tokens_mask=True,
+        chat_template=effective_template,
+        add_special_tokens=False,
+    )
+    pre_ids = pre["input_ids"]
+    pre_mask = pre["assistant_masks"]
+    if isinstance(pre_ids[0], list):
+        pre_ids = pre_ids[0]
+    if pre_mask is not None and isinstance(pre_mask[0], list):
+        pre_mask = pre_mask[0]
+    if pre_mask is None:
+        raise RuntimeError(
+            "return_assistant_tokens_mask=True did not produce assistant_masks. Ensure the chat template includes "
+            "`{% generation %}` / `{% endgeneration %}` around assistant content."
+        )
+
+    expandable_ids = {processor.image_token_id}
+    if hasattr(processor, "video_token_id"):
+        expandable_ids.add(processor.video_token_id)
+
+    expanded = _expand_token_mask_for_vlm(pre_ids, pre_mask, post_ids, expandable_ids)
+    if len(expanded) != len(post_ids):
+        raise RuntimeError(
+            f"Assistant mask length ({len(expanded)}) does not match input_ids length ({len(post_ids)}) after "
+            "vision token expansion."
+        )
+    if 1 not in expanded:
+        raise RuntimeError(
+            "You're using `assistant_only_loss=True`, but at least one example has no assistant tokens. Ensure the "
+            "chat template includes `{% generation %}` markers around assistant content."
+        )
+    return expanded
 
 
 if is_peft_available():
@@ -629,6 +732,8 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
     processor: ProcessorMixin
     max_length: int | None = None
     completion_only_loss: bool = False  # default not used in practice; SFTTrainer always passes the relevant value
+    assistant_only_loss: bool = False
+    chat_template: str | None = None
     pad_to_multiple_of: int | None = None
     dataset_text_field: str = "text"
     return_tensors: str = "pt"
@@ -658,7 +763,10 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
             messages = [
                 prepare_multimodal_messages(example["messages"], images=example["images"]) for example in examples
             ]
-            texts = self.processor.apply_chat_template(messages)
+            template_kwargs = {}
+            if self.chat_template is not None:
+                template_kwargs["chat_template"] = self.chat_template
+            texts = self.processor.apply_chat_template(messages, **template_kwargs)
         elif self.dataset_text_field in examples[0]:  # standard case
             texts = [example[self.dataset_text_field] for example in examples]
         else:
@@ -680,9 +788,24 @@ class DataCollatorForVisionLanguageModeling(DataCollatorMixin):
         )
         labels = output["input_ids"].clone()
         labels[output["attention_mask"] == 0] = -100
-        # We mask only padding tokens (-100) in the labels. Vision tokens are left unchanged because their handling in
-        # loss computation has to be done by the model, and masking them here would be infeasible in practice as vision
-        # token definitions vary across architectures.
+        if self.assistant_only_loss:
+            assistant_masks = []
+            for i, example in enumerate(examples):
+                if "messages" not in example:
+                    raise ValueError(
+                        "assistant_only_loss=True requires conversational examples with a `messages` field."
+                    )
+                images = example.get("images")
+                if images is None and "image" in example:
+                    images = [example["image"]]
+                messages = prepare_multimodal_messages(example["messages"], images=images)
+                valid_len = int(output["attention_mask"][i].sum().item())
+                post_ids = output["input_ids"][i][:valid_len].tolist()
+                mask = _compute_vlm_assistant_masks(self.processor, messages, post_ids, self.chat_template)
+                padded_mask = mask + [0] * (output["input_ids"].shape[1] - len(mask))
+                assistant_masks.append(torch.tensor(padded_mask, dtype=torch.long))
+            assistant_masks = torch.stack(assistant_masks)
+            labels[assistant_masks == 0] = -100
         output["labels"] = labels
         return output
 
@@ -1003,11 +1126,6 @@ class SFTTrainer(_BaseTrainer):
                 "Padding-free training is yet not supported for vision-language models. Please set "
                 "`padding_free=False` in the `SFTConfig`."
             )
-        if self._is_vlm and args.assistant_only_loss:
-            raise ValueError(
-                "Assistant-only loss is not yet supported for vision-language models. Please set "
-                "`assistant_only_loss=False` in the `SFTConfig`."
-            )
         if self._is_vlm and args.max_length is not None and args.truncation_mode == "keep_end":
             raise ValueError(
                 "truncation_mode='keep_end' is not supported for vision-language models. Image tokens reside "
@@ -1145,6 +1263,19 @@ class SFTTrainer(_BaseTrainer):
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
 
+        if args.assistant_only_loss and not is_conversational(dataset_sample):
+            raise ValueError(
+                "You set `assistant_only_loss=True`, but the dataset is not conversational. This option is only "
+                "supported for conversational datasets."
+            )
+
+        # When assistant_only_loss is enabled, swap in a training chat template with {% generation %} markers
+        # if the current template doesn't already have them.
+        if args.assistant_only_loss:
+            self.chat_template = resolve_training_chat_template(processing_class)
+        else:
+            self.chat_template = None
+
         if data_collator is None and not self._is_vision_dataset:
             # Get the pad token: if not provided, use the one from the processing class or the eos token
             # if the processing class does not have a pad token.
@@ -1169,6 +1300,8 @@ class SFTTrainer(_BaseTrainer):
                 processor=processing_class,
                 max_length=args.max_length,
                 completion_only_loss=self.completion_only_loss,
+                assistant_only_loss=args.assistant_only_loss,
+                chat_template=self.chat_template,
                 pad_to_multiple_of=args.pad_to_multiple_of,
                 dataset_text_field=args.dataset_text_field,
             )
@@ -1182,19 +1315,6 @@ class SFTTrainer(_BaseTrainer):
                 "disable packing by setting `packing=False`, or set `attn_implementation` in the model configuration "
                 "to one of these supported options."
             )
-        if args.assistant_only_loss and not is_conversational(dataset_sample):
-            raise ValueError(
-                "You set `assistant_only_loss=True`, but the dataset is not conversational. This option is only "
-                "supported for conversational datasets."
-            )
-
-        # When assistant_only_loss is enabled, swap in a training chat template with {% generation %} markers
-        # if the current template doesn't already have them.
-        if args.assistant_only_loss and "{% generation %}" not in processing_class.chat_template:
-            self.chat_template = get_training_chat_template(processing_class)
-        else:
-            self.chat_template = None
-
         # Dataset
         if self.padding_free and not args.packing and args.max_length is not None and not self._is_vision_dataset:
             raise ValueError(
