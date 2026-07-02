@@ -69,7 +69,7 @@ class RLTRLLaVA(lmms):
         pretrained: str = "llava-hf/llava-1.5-7b-hf",
         revision: str = "main",
         device: str = "cuda",
-        dtype: Optional[Union[str, torch.dtype]] = "bfloat16",
+        dtype: Optional[Union[str, torch.dtype]] = "auto",
         batch_size: int = 1,
         trust_remote_code: Optional[bool] = False,
         attn_implementation: Optional[str] = "eager",
@@ -129,7 +129,9 @@ class RLTRLLaVA(lmms):
         self._tokenizer = self._image_processor.tokenizer
         self._config = self._model.config
         self.batch_size_per_gpu = int(batch_size)
-        self.chat_template = chat_template or VICUNA_CHAT_TEMPLATE
+        # Use the checkpoint's HF multimodal chat template by default (see chat_template.jinja).
+        # VICUNA_CHAT_TEMPLATE is text-only and will stringify content parts without <image> tokens.
+        self.chat_template = chat_template
         self.use_cache = use_cache
 
         if accelerator.num_processes > 1 and device_map == "":
