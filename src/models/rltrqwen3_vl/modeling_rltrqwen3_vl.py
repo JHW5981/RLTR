@@ -456,7 +456,7 @@ class VisionTokenPruningAdaptor(nn.Module):
 
             h = vision_embeds
             for block in self.blocks:
-                h = h + block(h, full_embeds)
+                h = h + 0.1 * block(h, full_embeds)
 
             importance = pruning_importance_scores(self.out_proj(h).squeeze(-1))
             all_importances.append(importance)
@@ -850,6 +850,7 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
         mm_token_type_ids: Optional[torch.IntTensor] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Union[tuple, Qwen3VLModelOutputWithPast]:
+        disable_physical_drop = kwargs.pop("rltr_disable_physical_drop", False)
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -945,7 +946,7 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             past_len=int(past_len),
             image_token_mask=image_token_mask,
             visual_mask=visual_mask,
-            enabled=bool(_get_attr(self, "rltr_physical_drop_inference", True)),
+            enabled=bool(_get_attr(self, "rltr_physical_drop_inference", True)) and not disable_physical_drop,
         )
         if physical_drop:
             seq_keep = _build_sequence_keep_mask(image_token_mask, visual_mask)
