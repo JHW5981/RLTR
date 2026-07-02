@@ -1,0 +1,65 @@
+# SFT config for RLTR-LLaVA-1.5-7B on ShareGPT4V (pruning-adaptor-only training).
+# Launch:
+#   bash scripts/train-sft.sh \
+#     --config-file recipes/RLTR_LLaVA_1.5_7B/sft/config_demo_sharegpt4v.yaml \
+#     --accelerator ddp --gpus 0
+
+# Model
+model_name_or_path: llava-hf/llava-1.5-7b-hf
+model_revision: main
+mode: from_local_llava
+dtype: bfloat16
+attn_implementation: eager
+vision_token_keep_ratio: 0.5
+pruning_adaptor_num_blocks: 4
+
+# Data
+chat_template: "{% for message in messages %}{% if loop.index0 == 0 %}A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions. USER: {{ message['content'] }} {% elif message['role'] == 'user' %}USER: {{ message['content'] }} {% else %} ASSISTANT: {{ message['content'] }}{{ eos_token }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ 'ASSISTANT:' }}{% endif %}"
+# ShareGPT4V 走 sharegpt4v 专用预处理；不要写 dataset_mixture（那会走 MIX_NORM 路径）。
+dataset_name: Lin-Chen/ShareGPT4V
+dataset_config: ShareGPT4V
+system_prompt: ""
+dataset_train_split: train
+dataset_test_split: test
+
+# SFT trainer (only train pruning_adaptor when use_pruning_adaptor_grpo: true)
+use_pruning_adaptor_grpo: true
+ddp_find_unused_parameters: true
+bf16: true
+gradient_accumulation_steps: 5
+gradient_checkpointing: false
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+hub_model_id: RLTR-LLaVA-1.5-7B-SFT
+hub_strategy: every_save
+learning_rate: 2.0e-05
+log_level: info
+logging_first_step: true
+logging_steps: 1
+logging_strategy: steps
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+max_length: 2048
+max_steps: -1
+num_train_epochs: 1
+output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_LLaVA_1.5_7B-SFT
+per_device_eval_batch_size: 2
+per_device_train_batch_size: 2
+push_to_hub: false
+report_to:
+  - wandb
+wandb_entity: jhw15763365981
+wandb_project: rltr
+wandb_run_group: RLTR_LLaVA_1.5_7B-SFT
+save_total_limit: 3
+save_strategy: steps
+save_steps: 500
+eval_strategy: steps
+eval_steps: 500
+do_eval: true
+seed: 42
+use_liger_kernel: false
+warmup_ratio: 0.1
+assistant_only_loss: true
+max_grad_norm: 1.0

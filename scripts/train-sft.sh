@@ -235,7 +235,7 @@ ACCELERATE_LOG_LEVEL=info TRANSFORMERS_VERBOSITY=info accelerate launch \
   --num_machines 1 \
   --num_processes "$NUM_PROCESSES" \
   --machine_rank 0 \
-  --main_process_port "${MASTER_PORT:-29501}" \
+  --main_process_port "${MASTER_PORT:-29502}" \
   --rdzv_backend static \
   "$TRAIN_SCRIPT" \
   --config "$CONFIG_FILE" \

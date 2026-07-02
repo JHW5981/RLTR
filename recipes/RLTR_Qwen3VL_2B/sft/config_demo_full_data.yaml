@@ -339,9 +339,9 @@ wandb_project: rltr-full-data
 wandb_run_group: RLTR_Qwen3VL_2B-SFT
 save_total_limit: 3
 save_strategy: steps
-save_steps: 2040
+save_steps: 200
 eval_strategy: steps
-eval_steps: 2040
+eval_steps: 200
 do_eval: true
 seed: 42
 use_liger_kernel: false

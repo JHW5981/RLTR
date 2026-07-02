@@ -250,7 +250,12 @@ class GRPOConfig(trl.GRPOConfig):
     # 新加的参数
     mode: str = field(
         default="from_local_qwen3vl",
-        metadata={"help": "The mode to use for the model. Possible values: 'from_auto', 'from_local_qwen3_5'."},
+        metadata={
+            "help": (
+                "The mode to use for the model. Possible values: "
+                "'from_auto', 'from_local_qwen3_5', 'from_local_qwen3vl', 'from_local_llava'."
+            )
+        },
     )
     use_pruning_adaptor_grpo: bool = field(
         default=True,
@@ -301,7 +306,12 @@ class SFTConfig(trl.SFTConfig):
     # 新加的参数
     mode: str = field(
         default="from_local_qwen3vl",
-        metadata={"help": "The mode to use for the model. Possible values: 'from_auto', 'from_local_qwen3_5'."},
+        metadata={
+            "help": (
+                "The mode to use for the model. Possible values: "
+                "'from_auto', 'from_local_qwen3_5', 'from_local_qwen3vl', 'from_local_llava'."
+            )
+        },
     )
     use_pruning_adaptor_grpo: bool = field(
         default=True,

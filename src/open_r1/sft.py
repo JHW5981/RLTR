@@ -167,7 +167,8 @@ def main(script_args, training_args, model_args):
     logger.info("*** Save model ***")
     # Align the model's generation config with the tokenizer's eos token
     # to avoid unbounded generation in the transformers `pipeline()` function
-    trainer.model.generation_config.eos_token_id = tokenizer.tokenizer.eos_token_id
+    eos_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+    trainer.model.generation_config.eos_token_id = eos_tokenizer.eos_token_id
     trainer.save_model(training_args.output_dir)
     logger.info(f"Model saved to {training_args.output_dir}")
 

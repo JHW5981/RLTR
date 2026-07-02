@@ -372,6 +372,11 @@ def _patch_chunked_ce_lm_head(model: torch.nn.Module, chunk_size: int, is_vlm: b
         decoder_kwargs = {}
         if output_router_logits:
             decoder_kwargs["output_router_logits"] = True
+        if is_vlm:
+            # Loss computation needs decoder hidden states aligned with the original labels. RLTR's eval-time
+            # physical visual-token drop shortens the sequence, which is correct for generation but incompatible
+            # with token-level CE over full-length labels.
+            kwargs["rltr_disable_physical_drop"] = True
         # `self.base_model` gives the inner module (skipping `lm_head`) — text decoder for LMs, multimodal wrapper
         # for VLMs (so vision-token injection runs before the text decoder). `get_decoder()` won't do: on VLMs it
         # returns just the text stack and feeds image-placeholder IDs through it.
