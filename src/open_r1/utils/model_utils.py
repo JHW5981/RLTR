@@ -114,6 +114,16 @@ def get_tokenizer(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig
         tokenizer = RLTRQwen3VLProcessor.from_pretrained(model_args.model_name_or_path, max_pixels=model_args.max_pixels, min_pixels=model_args.min_pixels)
         if training_args.chat_template is not None:
             tokenizer.tokenizer.chat_template = training_args.chat_template
+    elif training_args.mode == "from_local_llava":
+        from transformers import AutoProcessor
+
+        tokenizer = AutoProcessor.from_pretrained(
+            model_args.model_name_or_path,
+            revision=model_args.model_revision,
+            trust_remote_code=model_args.trust_remote_code,
+        )
+        if training_args.chat_template is not None:
+            tokenizer.tokenizer.chat_template = training_args.chat_template
     else:
         raise ValueError(f"Cannot import tokenizer from invalid mode: {training_args.mode}")
     return tokenizer
@@ -184,6 +194,37 @@ def get_model(model_args: ModelConfig, training_args: SFTConfig | GRPOConfig) ->
             config=config,
             **model_kwargs,
         )
+    elif training_args.mode == "from_local_llava":
+        from transformers.models.llava.configuration_llava import LlavaConfig
+
+        from models.rltrllava.modeling_rltrllava import LlavaForConditionalGeneration
+
+        torch_dtype = (
+            model_args.dtype if model_args.dtype in ["auto", None] else getattr(torch, model_args.dtype)
+        )
+        quantization_config = get_quantization_config(model_args)
+        model_kwargs = dict(
+            attn_implementation=model_args.attn_implementation,
+            torch_dtype=torch_dtype,
+            device_map=get_kbit_device_map() if quantization_config is not None else None,
+            quantization_config=quantization_config,
+        )
+        config = LlavaConfig.from_pretrained(
+            model_args.model_name_or_path,
+            trust_remote_code=model_args.trust_remote_code,
+        )
+        num_blocks = getattr(model_args, "pruning_adaptor_num_blocks", None)
+        if num_blocks is not None:
+            config.pruning_adaptor_num_blocks = int(num_blocks)
+        keep_ratio = getattr(model_args, "vision_token_keep_ratio", None)
+        if keep_ratio is not None:
+            config.vision_token_keep_ratio = float(keep_ratio)
+        model = LlavaForConditionalGeneration.from_pretrained(
+            model_args.model_name_or_path,
+            config=config,
+            **model_kwargs,
+        )
+        model.config.use_cache = False if training_args.gradient_checkpointing else True
     else:
         raise ValueError(f"Cannot import model from invalid mode: {training_args.mode}")
     _maybe_set_vision_token_keep_ratio(model, model_args)

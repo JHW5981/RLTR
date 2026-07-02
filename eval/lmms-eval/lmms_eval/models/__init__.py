@@ -62,6 +62,7 @@ AVAILABLE_SIMPLE_MODELS = {
     "llava_pdrop": "LlavaPDrop",
     "llava_cdpruner": "LlavaCDPruner",
     "llava_vscan": "LlavaVScan",
+    "rltrllava": "RLTRLLaVA",
     "llava_onevision": "Llava_OneVision",
     "llava_onevision1_5": "Llava_OneVision1_5",
     "llava_onevision_moviechat": "Llava_OneVision_MovieChat",
