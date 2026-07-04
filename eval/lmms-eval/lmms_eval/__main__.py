@@ -3,6 +3,9 @@ import sys
 # CLI dispatcher which handles subcommands (tasks, models, eval, ui, ...)
 # as well as the legacy flat-args form (--model X --tasks Y).
 if __name__ == "__main__":
+    from lmms_eval.process_title import set_process_title_from_env
+
+    set_process_title_from_env()
     from lmms_eval.cli.dispatch import main
 
     main()
