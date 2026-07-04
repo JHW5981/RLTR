@@ -470,6 +470,7 @@ class VisionTokenPruningAdaptor(nn.Module):
         num_vis_per_sample: list[int],
         training: bool = True,
         use_ste: bool = False,
+        gumbel_rank_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         importance_splits = torch.split(importance, [i // 4 for i in num_vis_per_sample])
 
@@ -484,14 +485,16 @@ class VisionTokenPruningAdaptor(nn.Module):
                 mask_b = straight_through_topk_keep(rank_logits_b, k)
                 log_prob_b = torch.tensor(0.0, device=importance_b.device)
             elif training:
+                tau = max(float(gumbel_rank_temperature), 1e-8)
+                rank_logits_scaled = rank_logits_b / tau
                 gumbel_noise = -torch.log(-torch.log(torch.rand_like(rank_logits_b).clamp(min=1e-8)))
-                perturbed = rank_logits_b + gumbel_noise
+                perturbed = rank_logits_scaled + gumbel_noise
                 _, selected_indices = torch.topk(perturbed, k, dim=0)
                 selected_indices_sorted, _ = torch.sort(selected_indices)
 
                 mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
                 mask_b[selected_indices_sorted] = True
-                log_prob_b = self._plackett_luce_log_prob(rank_logits_b, selected_indices_sorted)
+                log_prob_b = self._plackett_luce_log_prob(rank_logits_scaled, selected_indices_sorted)
             else:
                 _, selected_indices = torch.topk(importance_b, k, dim=0)
                 selected_indices_sorted, _ = torch.sort(selected_indices)

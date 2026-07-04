@@ -7,10 +7,32 @@ import os
 from functools import partial
 
 from datasets import DatasetDict
-from dataset.make_conversation import _make_conversation_mme, _make_conversation_refcoco, _make_conversation_sharegpt4v
+from dataset.make_conversation import (
+    _make_conversation_mme,
+    _make_conversation_refcoco,
+    _make_conversation_sharegpt4v,
+    _make_conversation_auto_mix,
+    _mix_norm_get_answer,
+    _mix_norm_get_image_path,
+)
 
 from open_r1.configs import GRPOConfig, GRPOScriptArguments
 from open_r1.utils import get_dataset
+
+
+
+def _keep_mix_norm_grpo_columns_only(dataset):
+    """
+    Keep only GRPO-needed columns for MIX_NORM.
+
+    prompts already contains image path in the image item, so we drop raw image columns
+    to avoid unnecessary PIL/Arrow decoding in DataLoader.
+    """
+    keep = {"prompts", "question", "answer", "image_path", "source", "sample_type", "reward_type"}
+    remove = [name for name in dataset.column_names if name not in keep]
+    if remove:
+        dataset = dataset.remove_columns(remove)
+    return dataset
 
 
 def _keep_prompt_columns_only(dataset):
@@ -112,6 +134,92 @@ def prepare_sharegpt4v_grpo_vl_dataset(
         logger.info("Dataset.map using num_proc=%s (multiprocessing, not threads)", nproc)
     mapped = out.map(mapper, **map_kw)
     return DatasetDict({split: _keep_prompt_columns_only(mapped[split]) for split in mapped})
+
+
+
+def prepare_mix_norm_grpo_vl_dataset(
+    script_args: GRPOScriptArguments,
+    training_args: GRPOConfig,
+    logger: logging.Logger,
+) -> DatasetDict:
+    """
+    Prepare MIX_NORM_PATHIMG / dataset_mixture for GRPO.
+
+    Output:
+      - prompts: multimodal chat prompt, image path embedded in image item
+      - question: normalized question
+      - answer: normalized target answer for reward
+      - image_path: local absolute image path
+    """
+    dataset = get_dataset(script_args)
+
+    if isinstance(dataset, DatasetDict):
+        if script_args.dataset_train_split in dataset:
+            full_dataset = dataset[script_args.dataset_train_split]
+        elif "train" in dataset:
+            full_dataset = dataset["train"]
+        else:
+            first_key = list(dataset.keys())[0]
+            full_dataset = dataset[first_key]
+    else:
+        full_dataset = dataset
+
+    mix_cfg = getattr(script_args, "dataset_mixture", None)
+    test_size = getattr(mix_cfg, "test_split_size", 0.1) if mix_cfg is not None else 0.1
+    split_seed = getattr(mix_cfg, "seed", training_args.seed) if mix_cfg is not None else training_args.seed
+
+    if test_size and float(test_size) > 0:
+        split = full_dataset.train_test_split(test_size=float(test_size), seed=split_seed)
+        out = DatasetDict({"train": split["train"], "test": split["test"]})
+    else:
+        out = DatasetDict({"train": full_dataset})
+
+    logger.info(
+        "MIX_NORM GRPO split: "
+        f"train={len(out['train'])}, "
+        f"test={len(out['test']) if 'test' in out else 0}, "
+        f"total={len(full_dataset)}, test_size={test_size}"
+    )
+
+    prompt_column = getattr(script_args, "dataset_prompt_column", None) or "question"
+
+    def mapper(example):
+        converted = _make_conversation_auto_mix(example, prompt_column=prompt_column)
+        answer = _mix_norm_get_answer(example)
+        image_path = _mix_norm_get_image_path(example)
+
+        converted["answer"] = answer
+        converted["image_path"] = image_path or ""
+        converted["source"] = str(example.get("source", "") or "")
+        converted["sample_type"] = str(example.get("sample_type", "") or "")
+        converted["reward_type"] = str(example.get("reward_type", "") or "")
+        return converted
+
+    def valid(example):
+        return (
+            isinstance(example.get("prompts"), list)
+            and len(example["prompts"]) > 0
+            and str(example.get("answer", "")).strip() != ""
+            and str(example.get("image_path", "")).strip() != ""
+            and os.path.isfile(str(example.get("image_path", "")))
+        )
+
+    map_kw = {}
+    nproc = script_args.dataset_map_num_proc
+    if nproc is not None and nproc > 1:
+        map_kw["num_proc"] = nproc
+        logger.info("Dataset.map using num_proc=%s for MIX_NORM GRPO", nproc)
+
+    mapped = out.map(mapper, **map_kw)
+    mapped = mapped.filter(valid, **map_kw)
+
+    logger.info(
+        "MIX_NORM GRPO prepared: "
+        f"train={len(mapped['train'])}, "
+        f"test={len(mapped['test']) if 'test' in mapped else 0}"
+    )
+
+    return DatasetDict({split: _keep_mix_norm_grpo_columns_only(mapped[split]) for split in mapped})
 
 
 def prepare_refcoco_grpo_vl_dataset(
