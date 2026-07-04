@@ -250,6 +250,7 @@ dataset_mixture:
 output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_LLaVA_1.5_7B-SFT-FULL-DATA
 run_name: rltr-llava-sft-full-data-block4-assist-only
 use_pruning_adaptor_grpo: true
+gumbel_rank_temperature: 1.0
 ddp_find_unused_parameters: true
 bf16: true
 gradient_accumulation_steps: 5

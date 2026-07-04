@@ -1,0 +1,346 @@
+model_name_or_path: /mnt/inaisfs/home/hbysci/sci_1/pretrained_weights/Qwen3-VL-2B-Instruct
+model_revision: main
+dtype: bfloat16
+attn_implementation: eager
+vision_token_keep_ratio: 0.2
+pruning_adaptor_num_blocks: 4
+dataset_map_num_proc: 6
+chat_template: "{%- if tools %}\n    {{- '<|im_start|>system\\n' }}\n    {%- if messages[0].role\
+  \ == 'system' %}\n        {%- if messages[0].content is string %}\n            {{-\
+  \ messages[0].content }}\n        {%- else %}\n            {%- for content in messages[0].content\
+  \ %}\n                {%- if 'text' in content %}\n                    {{- content.text\
+  \ }}\n                {%- endif %}\n            {%- endfor %}\n        {%- endif\
+  \ %}\n        {{- '\\n\\n' }}\n    {%- endif %}\n    {{- \"# Tools\\n\\nYou may\
+  \ call one or more functions to assist with the user query.\\n\\nYou are provided\
+  \ with function signatures within <tools></tools> XML tags:\\n<tools>\" }}\n   \
+  \ {%- for tool in tools %}\n        {{- \"\\n\" }}\n        {{- tool | tojson }}\n\
+  \    {%- endfor %}\n    {{- \"\\n</tools>\\n\\nFor each function call, return a\
+  \ json object with function name and arguments within <tool_call></tool_call> XML\
+  \ tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\\
+  n</tool_call><|im_end|>\\n\" }}\n{%- else %}\n    {%- if messages[0].role == 'system'\
+  \ %}\n        {{- '<|im_start|>system\\n' }}\n        {%- if messages[0].content\
+  \ is string %}\n            {{- messages[0].content }}\n        {%- else %}\n  \
+  \          {%- for content in messages[0].content %}\n                {%- if 'text'\
+  \ in content %}\n                    {{- content.text }}\n                {%- endif\
+  \ %}\n            {%- endfor %}\n        {%- endif %}\n        {{- '<|im_end|>\\\
+  n' }}\n    {%- endif %}\n{%- endif %}\n{%- set image_count = namespace(value=0)\
+  \ %}\n{%- set video_count = namespace(value=0) %}\n{%- for message in messages %}\n\
+  \    {%- if message.role == \"user\" %}\n        {{- '<|im_start|>' + message.role\
+  \ + '\\n' }}\n        {%- if message.content is string %}\n            {{- message.content\
+  \ }}\n        {%- else %}\n            {%- for content in message.content %}\n \
+  \               {%- if content.type == 'image' or 'image' in content or 'image_url'\
+  \ in content %}\n                    {%- set image_count.value = image_count.value\
+  \ + 1 %}\n                    {%- if add_vision_id %}Picture {{ image_count.value\
+  \ }}: {% endif -%}\n                    <|vision_start|><|image_pad|><|vision_end|>\n\
+  \                {%- elif content.type == 'video' or 'video' in content %}\n   \
+  \                 {%- set video_count.value = video_count.value + 1 %}\n       \
+  \             {%- if add_vision_id %}Video {{ video_count.value }}: {% endif -%}\n\
+  \                    <|vision_start|><|video_pad|><|vision_end|>\n             \
+  \   {%- elif 'text' in content %}\n                    {{- content.text }}\n   \
+  \             {%- endif %}\n            {%- endfor %}\n        {%- endif %}\n  \
+  \      {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"assistant\" %}\n \
+  \       {{- '<|im_start|>' + message.role + '\\n' }}\n        {%- if message.content\
+  \ is string %}\n            {{- message.content }}\n        {%- else %}\n      \
+  \      {%- for content_item in message.content %}\n                {%- if 'text'\
+  \ in content_item %}\n                    {{- content_item.text }}\n           \
+  \     {%- endif %}\n            {%- endfor %}\n        {%- endif %}\n        {%-\
+  \ if message.tool_calls %}\n            {%- for tool_call in message.tool_calls\
+  \ %}\n                {%- if (loop.first and message.content) or (not loop.first)\
+  \ %}\n                    {{- '\\n' }}\n                {%- endif %}\n         \
+  \       {%- if tool_call.function %}\n                    {%- set tool_call = tool_call.function\
+  \ %}\n                {%- endif %}\n                {{- '<tool_call>\\n{\"name\"\
+  : \"' }}\n                {{- tool_call.name }}\n                {{- '\", \"arguments\"\
+  : ' }}\n                {%- if tool_call.arguments is string %}\n              \
+  \      {{- tool_call.arguments }}\n                {%- else %}\n               \
+  \     {{- tool_call.arguments | tojson }}\n                {%- endif %}\n      \
+  \          {{- '}\\n</tool_call>' }}\n            {%- endfor %}\n        {%- endif\
+  \ %}\n        {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}\n\
+  \        {%- if loop.first or (messages[loop.index0 - 1].role != \"tool\") %}\n\
+  \            {{- '<|im_start|>user' }}\n        {%- endif %}\n        {{- '\\n<tool_response>\\\
+  n' }}\n        {%- if message.content is string %}\n            {{- message.content\
+  \ }}\n        {%- else %}\n            {%- for content in message.content %}\n \
+  \               {%- if content.type == 'image' or 'image' in content or 'image_url'\
+  \ in content %}\n                    {%- set image_count.value = image_count.value\
+  \ + 1 %}\n                    {%- if add_vision_id %}Picture {{ image_count.value\
+  \ }}: {% endif -%}\n                    <|vision_start|><|image_pad|><|vision_end|>\n\
+  \                {%- elif content.type == 'video' or 'video' in content %}\n   \
+  \                 {%- set video_count.value = video_count.value + 1 %}\n       \
+  \             {%- if add_vision_id %}Video {{ video_count.value }}: {% endif -%}\n\
+  \                    <|vision_start|><|video_pad|><|vision_end|>\n             \
+  \   {%- elif 'text' in content %}\n                    {{- content.text }}\n   \
+  \             {%- endif %}\n            {%- endfor %}\n        {%- endif %}\n  \
+  \      {{- '\\n</tool_response>' }}\n        {%- if loop.last or (messages[loop.index0\
+  \ + 1].role != \"tool\") %}\n            {{- '<|im_end|>\\n' }}\n        {%- endif\
+  \ %}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{-\
+  \ '<|im_start|>assistant\\n' }}\n{%- endif %}\n"
+dataset_prompt_column: question
+system_prompt: ''
+dataset_train_split: train
+dataset_test_split: test
+dataset_name: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM
+dataset_mixture:
+  datasets:
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/textvqa_10k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.5
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/docvqa_train
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.6
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/gqa_debug_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/llava80k_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.5
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/coco_caption_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.4
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/flickr30k_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.3
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/sharegpt4v_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.4
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/refcocog_val
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.5
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/aokvqa_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.8
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/chartqa_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/mathvista_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  seed: 42
+  test_split_size: 0.1
+output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/hparam-search/weight-vqa-heavy
+run_name: hparam-weight-vqa-heavy-lr2e-5-bk4-keep0.2-vqa_heavy
+use_pruning_adaptor_grpo: true
+ddp_find_unused_parameters: true
+bf16: true
+gradient_accumulation_steps: 5
+gradient_checkpointing: false
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+hub_model_id: Qwen3VL-2B-SFT
+hub_strategy: every_save
+learning_rate: 2.0e-05
+log_level: info
+logging_first_step: true
+logging_steps: 1
+logging_strategy: steps
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+max_length: 2304
+max_steps: -1
+num_train_epochs: 1
+per_device_eval_batch_size: 3
+per_device_train_batch_size: 3
+push_to_hub: false
+report_to:
+- wandb
+wandb_entity: jhw15763365981
+wandb_project: rltr-full-data
+wandb_run_group: RLTR_Qwen3VL_2B-SFT
+save_total_limit: 3
+save_strategy: steps
+save_steps: 200
+eval_strategy: steps
+eval_steps: 200
+do_eval: true
+seed: 42
+use_liger_kernel: false
+loss_type: chunked_nll
+warmup_ratio: 0.1
+assistant_only_loss: true
+max_grad_norm: 1.0
