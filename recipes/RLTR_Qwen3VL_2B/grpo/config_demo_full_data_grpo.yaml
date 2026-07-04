@@ -352,8 +352,10 @@ do_eval: true
 wandb_run_group: RLTR_Qwen3VL_2B-GRPO
 reward_funcs:
 - rltr_match
+- bbox_iou
 reward_weights:
 - 1.0
+- 0.1
 seed: 42
 use_liger_kernel: false
 loss_type: chunked_nll

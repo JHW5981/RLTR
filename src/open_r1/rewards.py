@@ -149,15 +149,19 @@ def bbox_iou_reward(
     imb_full: Optional[torch.Tensor] = None,
     image_grid_thw: Optional[torch.Tensor] = None,
     num_generations: Optional[int] = None,
+    target_bboxes: Optional[Sequence[Any]] = None,
+    image_sizes: Optional[Sequence[Any]] = None,
     **kwargs,
 ) -> List[Optional[float]]:
     """
-    IoU between pruned visual tokens and bbox-covered tokens (RefCOCO-style).
+    Strict mask-level IoU reward.
 
-    Requires pruning GRPO context (``visual_mask_rows``, ``imb_full``, etc.) passed
-    from ``GRPOTrainer._calculate_rewards(..., pruning_context=...)``.
+    Requirements:
+      - target_bboxes: absolute xywh, [x, y, w, h] or [[x, y, w, h]]
+      - image_size: [W, H]
+      - visual_mask_rows / imb_full / image_grid_thw from pruning_context
     """
-    del solutions, completions, kwargs
+    del solutions, kwargs
 
     if (
         inputs is None
@@ -166,36 +170,90 @@ def bbox_iou_reward(
         or image_grid_thw is None
         or num_generations is None
     ):
-        batch_size = len(inputs) if inputs is not None else 0
-        return [0.0] * batch_size
+        return [0.0] * len(completions)
 
     device = visual_mask_rows.device
-    rewards: List[float] = []
-    local_batch_size = visual_mask_rows.size(0)
+    rewards: List[Optional[float]] = []
+
+    local_batch_size = int(visual_mask_rows.size(0))
+    g = int(num_generations)
 
     for row in range(local_batch_size):
-        src_idx = row // num_generations
+        src_idx = row // g
 
-        if row < len(inputs):
+        if len(inputs) == local_batch_size:
             sample = inputs[row]
         else:
-            sample = inputs[src_idx]
+            sample = inputs[min(src_idx, len(inputs) - 1)]
 
-        bbox = sample.get("bbox", None)
+        box = sample.get("target_bboxes", None)
+
+        if box in (None, [], "") and target_bboxes is not None:
+            if row < len(target_bboxes):
+                box = target_bboxes[row]
+            elif src_idx < len(target_bboxes):
+                box = target_bboxes[src_idx]
+
+        if isinstance(box, torch.Tensor):
+            box = box.detach().cpu().tolist()
+        elif hasattr(box, "tolist"):
+            box = box.tolist()
+
+        # Accept [x, y, w, h] or [[x, y, w, h]]
+        if isinstance(box, (list, tuple)) and len(box) > 0:
+            if len(box) == 4 and all(isinstance(v, (int, float)) for v in box):
+                pass
+            elif isinstance(box[0], (list, tuple)) and len(box[0]) >= 4:
+                box = box[0]
+            else:
+                rewards.append(None)
+                continue
+        else:
+            rewards.append(None)
+            continue
+
         image_size = sample.get("image_size", None)
-        image = sample.get("image", None)
 
-        if image_size is None and hasattr(image, "size"):
-            image_size = image.size
+        if image_size in (None, [], "") and image_sizes is not None:
+            if row < len(image_sizes):
+                image_size = image_sizes[row]
+            elif src_idx < len(image_sizes):
+                image_size = image_sizes[src_idx]
 
-        if bbox is None or image_size is None:
-            rewards.append(0.0)
+        if isinstance(image_size, torch.Tensor):
+            image_size = image_size.detach().cpu().tolist()
+        elif hasattr(image_size, "tolist"):
+            image_size = image_size.tolist()
+
+        if not isinstance(image_size, (list, tuple)) or len(image_size) < 2:
+            rewards.append(None)
+            continue
+
+        try:
+            x, y, w, h = [float(v) for v in box[:4]]
+            img_w, img_h = float(image_size[0]), float(image_size[1])
+        except Exception:
+            rewards.append(None)
+            continue
+
+        if img_w <= 0 or img_h <= 0 or w <= 0 or h <= 0:
+            rewards.append(None)
+            continue
+
+        # Strict absolute xywh -> normalized xyxy
+        x1 = max(0.0, min(1.0, x / img_w))
+        y1 = max(0.0, min(1.0, y / img_h))
+        x2 = max(0.0, min(1.0, (x + w) / img_w))
+        y2 = max(0.0, min(1.0, (y + h) / img_h))
+
+        if x2 <= x1 or y2 <= y1:
+            rewards.append(None)
             continue
 
         if image_grid_thw.size(0) == local_batch_size:
             grid = image_grid_thw[row]
         else:
-            grid = image_grid_thw[src_idx]
+            grid = image_grid_thw[min(src_idx, image_grid_thw.size(0) - 1)]
 
         raw_grid_h = int(grid[-2].item())
         raw_grid_w = int(grid[-1].item())
@@ -214,39 +272,29 @@ def bbox_iou_reward(
                 grid_w = raw_grid_w // merge_size
                 break
 
-        if isinstance(bbox, torch.Tensor):
-            box = bbox.detach().float().cpu().tolist()
-        else:
-            box = bbox
-
-        x, y, w, h = box[:4]
-        img_w, img_h = image_size
-
-        x1 = max(0.0, min(1.0, float(x) / float(img_w)))
-        y1 = max(0.0, min(1.0, float(y) / float(img_h)))
-        x2 = max(0.0, min(1.0, (float(x) + float(w)) / float(img_w)))
-        y2 = max(0.0, min(1.0, (float(y) + float(h)) / float(img_h)))
-
-        if x2 < x1:
-            x1, x2 = x2, x1
-        if y2 < y1:
-            y1, y2 = y2, y1
-
-        xs = (torch.arange(grid_w, device=device).float() + 0.5) / grid_w
-        ys = (torch.arange(grid_h, device=device).float() + 0.5) / grid_h
+        xs = (torch.arange(grid_w, device=device).float() + 0.5) / float(grid_w)
+        ys = (torch.arange(grid_h, device=device).float() + 0.5) / float(grid_h)
         yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+
         bbox_mask = ((xx >= x1) & (xx <= x2) & (yy >= y1) & (yy <= y2)).reshape(-1)
 
         n = min(kept_mask.numel(), bbox_mask.numel())
+        if n == 0:
+            rewards.append(None)
+            continue
+
         kept_mask = kept_mask[:n]
         bbox_mask = bbox_mask[:n]
 
         inter = (kept_mask & bbox_mask).sum().float()
         union = (kept_mask | bbox_mask).sum().float()
-        rewards.append(float((inter / union).item()) if union.item() > 0 else 0.0)
+
+        if union.item() <= 0:
+            rewards.append(None)
+        else:
+            rewards.append(float((inter / union).item()))
 
     return rewards
-
 
 bbox_iou_reward.needs_pruning_context = True  # type: ignore[attr-defined]
 

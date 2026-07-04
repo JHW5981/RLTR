@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from functools import partial
-
+from PIL import Image
 from datasets import DatasetDict
 from dataset.make_conversation import (
     _make_conversation_mme,
@@ -20,6 +20,34 @@ from open_r1.configs import GRPOConfig, GRPOScriptArguments
 from open_r1.utils import get_dataset
 
 
+def _to_py(x):
+    """Convert numpy/pyarrow-like values to plain Python containers."""
+    if x is None:
+        return []
+    if hasattr(x, "tolist"):
+        x = x.tolist()
+    if isinstance(x, tuple):
+        return [_to_py(v) for v in x]
+    if isinstance(x, list):
+        return [_to_py(v) for v in x]
+    if isinstance(x, dict):
+        return {str(k): _to_py(v) for k, v in x.items()}
+    return x
+def _get_image_size_from_path(image_path):
+    """
+    Return image size as [W, H] from local image path.
+    Used by MIX_NORM bbox_iou_reward.
+    """
+    if not image_path:
+        return []
+    try:
+        with Image.open(str(image_path)) as im:
+            w, h = im.size
+        return [int(w), int(h)]
+    except Exception:
+        return []
+
+
 
 def _keep_mix_norm_grpo_columns_only(dataset):
     """
@@ -28,7 +56,18 @@ def _keep_mix_norm_grpo_columns_only(dataset):
     prompts already contains image path in the image item, so we drop raw image columns
     to avoid unnecessary PIL/Arrow decoding in DataLoader.
     """
-    keep = {"prompts", "question", "answer", "image_path", "source", "sample_type", "reward_type"}
+    keep = {
+        "prompts",
+        "question",
+        "answer",
+        "image_path",
+        "source",
+        "image_size",
+        "sample_type",
+        "reward_type",
+        "target_bboxes",
+        "support_bboxes",
+    }
     remove = [name for name in dataset.column_names if name not in keep]
     if remove:
         dataset = dataset.remove_columns(remove)
@@ -193,6 +232,9 @@ def prepare_mix_norm_grpo_vl_dataset(
         converted["source"] = str(example.get("source", "") or "")
         converted["sample_type"] = str(example.get("sample_type", "") or "")
         converted["reward_type"] = str(example.get("reward_type", "") or "")
+        converted["target_bboxes"] = _to_py(example.get("target_bboxes", []))
+        converted["support_bboxes"] = _to_py(example.get("support_bboxes", []))
+        converted["image_size"] = _get_image_size_from_path(image_path)
         return converted
 
     def valid(example):

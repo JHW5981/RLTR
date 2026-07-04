@@ -411,7 +411,16 @@ class GRPOTrainer(Trainer):
         # Instead, we set them to the columns expected by the `training_step` method, hence the override.
         if self._signature_columns is None:
             # Images live inside `prompts` as JPEG bytes; do not keep `image` (HF Image decode is slow).
-            self._signature_columns = ["prompts", "answer", "bbox", "image_size"]
+            self._signature_columns = [
+                "prompts",
+                "answer",
+                "image_path",
+                "image_size",
+                "target_bboxes",
+                "source",
+                "sample_type",
+                "reward_type",
+            ]
 
     # This method overrides `Trainer.get_train_dataloader` to support our custom batching strategy.
     # Instead of returning a standard per-step batch (i.e., `per_device_batch_size), our dataloader loads an
@@ -674,10 +683,22 @@ class GRPOTrainer(Trainer):
         completion_ids_list: list[list[int]],
         pruning_context: Optional[dict[str, Any]] = None,
     ):
-        """按 TRL/HF GRPO 习惯收集 reward；自定义标量函数会收到数据中除 prompts 外的列。"""
         device = self.accelerator.device
-        solutions = [x["answer"] for x in inputs]
-        rewards_per_func = torch.zeros(len(solutions), len(self.reward_funcs), device=device)
+
+        solutions = [x.get("answer", "") for x in inputs]
+
+        reward_kwargs = {
+            "solutions": solutions,
+            "solution": solutions,
+            "target_bboxes": [x.get("target_bboxes", []) for x in inputs],
+            "image_sizes": [x.get("image_size", []) for x in inputs],
+        }
+
+        rewards_per_func = torch.zeros(
+            len(solutions),
+            len(self.reward_funcs),
+            device=device,
+        )
 
         for i, (reward_func, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_func_names)
@@ -687,23 +708,33 @@ class GRPOTrainer(Trainer):
                     if pruning_context is None:
                         output_reward_func = [0.0] * len(solutions)
                     else:
+                        call_kwargs = dict(reward_kwargs)
+                        call_kwargs.update(pruning_context)
+                        call_kwargs.setdefault("inputs", inputs)
+
                         output_reward_func = reward_func(
-                            solutions=solutions,
                             completions=completions_text,
-                            **pruning_context,
+                            **call_kwargs,
                         )
                 else:
                     output_reward_func = reward_func(
-                        solutions=solutions,
                         completions=completions_text,
+                        **reward_kwargs,
                     )
-                output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
 
-                rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+                output_reward_func = [
+                    reward if reward is not None else torch.nan
+                    for reward in output_reward_func
+                ]
+
+                rewards_per_func[:, i] = torch.tensor(
+                    output_reward_func,
+                    dtype=torch.float32,
+                    device=device,
+                )
 
         rewards_per_func = gather(rewards_per_func)
         return rewards_per_func
-
     @staticmethod
     def _to_pil_image_for_vllm(image_obj: Any) -> Any:
         if isinstance(image_obj, PILImage.Image):
