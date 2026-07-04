@@ -1,0 +1,284 @@
+model_name_or_path: llava-hf/llava-1.5-7b-hf
+model_revision: main
+mode: from_local_llava
+dtype: bfloat16
+attn_implementation: eager
+vision_token_keep_ratio: 0.5
+pruning_adaptor_num_blocks: 4
+dataset_map_num_proc: 6
+chat_template: '{% for message in messages %}{% if loop.index0 == 0 %}A chat between
+  a curious user and an artificial intelligence assistant. The assistant gives helpful,
+  detailed, and polite answers to the user''s questions. USER: {{ message[''content'']
+  }} {% elif message[''role''] == ''user'' %}USER: {{ message[''content''] }} {% else
+  %} ASSISTANT: {{ message[''content''] }}{{ eos_token }}{% endif %}{% endfor %}{%
+  if add_generation_prompt %}{{ ''ASSISTANT:'' }}{% endif %}'
+dataset_prompt_column: question
+system_prompt: ''
+dataset_train_split: train
+dataset_test_split: test
+dataset_name: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM
+dataset_mixture:
+  datasets:
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/textvqa_10k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.1
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/docvqa_train
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.15
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/gqa_debug_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/llava80k_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.8
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/coco_caption_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/flickr30k_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/sharegpt4v_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.8
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/refcocog_val
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.5
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/aokvqa_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.8
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/chartqa_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.8
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/mathvista_2k
+    split: train
+    columns:
+    - image
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 1.0
+  seed: 42
+  test_split_size: 0.1
+output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/hparam-search-llava/weight-caption-heavy
+run_name: hparam-llava-weight-caption-heavy-lr2e-5-bk4-keep0.5-caption_heavy
+use_pruning_adaptor_grpo: true
+ddp_find_unused_parameters: true
+bf16: true
+gradient_accumulation_steps: 5
+gradient_checkpointing: false
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+hub_model_id: RLTR-LLaVA-1.5-7B-SFT
+hub_strategy: every_save
+learning_rate: 2.0e-05
+log_level: info
+logging_first_step: true
+logging_steps: 1
+logging_strategy: steps
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+max_length: 2048
+max_steps: -1
+num_train_epochs: 1
+per_device_eval_batch_size: 2
+per_device_train_batch_size: 2
+push_to_hub: false
+report_to:
+- wandb
+wandb_entity: jhw15763365981
+wandb_project: rltr-full-data
+wandb_run_group: RLTR_LLaVA_1.5_7B-SFT
+save_total_limit: 3
+save_strategy: steps
+save_steps: 200
+eval_strategy: steps
+eval_steps: 200
+do_eval: true
+seed: 42
+use_liger_kernel: false
+warmup_ratio: 0.1
+assistant_only_loss: true
+max_grad_norm: 1.0
