@@ -263,6 +263,27 @@ class GRPOConfig(trl.GRPOConfig):
             "help": "If True, freeze backbone and train only pruning_adaptor (SFT and GRPO)."
         },
     )
+    init_pruning_adaptor: Optional[bool] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Whether to reinitialize pruning_adaptor after loading the model. "
+                "None (default) auto-detects from checkpoint; True always reinitializes; "
+                "False keeps loaded weights (e.g. SFT checkpoint)."
+            )
+        },
+    )
+    gumbel_rank_temperature: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Temperature for Plackett-Luce Gumbel-top-k token selection during GRPO. "
+                "Rank logits are divided by this value before adding Gumbel noise; "
+                "values below 1.0 sharpen the policy (model logits dominate noise), "
+                "values above 1.0 increase exploration."
+            )
+        },
+    )
 
 
 @dataclass
@@ -353,7 +374,12 @@ class GRPOScriptArguments(ScriptArguments):
     reward_funcs: list[str] = field(
         default_factory=lambda: ["accuracy", "format", "tag_count"],
         metadata={
-            "help": "List of reward functions. Possible values: 'accuracy', 'format', 'reasoning_steps', 'cosine', 'repetition_penalty', 'length', tag_count', 'code', 'code_format'"
+            "help": (
+                "List of reward functions. Possible values include 'rltr_match', 'bbox_iou', "
+                "'accuracy', 'format', 'reasoning_steps', 'cosine', 'repetition_penalty', "
+                "'length', 'tag_count', 'code', 'code_format', 'soft_overlong_punishment'. "
+                "'bbox_iou' requires pruning GRPO context and only applies when listed here."
+            )
         },
     )
     cosine_min_value_wrong: float = field(
@@ -442,9 +468,4 @@ class GRPOScriptArguments(ScriptArguments):
     soft_punish_cache: int = field(
         default=4096,
         metadata={"help": "Minimum number of characters in completion."},
-    )
-
-    bbox_iou_reward_weight: float = field(
-        default=0.2,
-        metadata={"help": "Weight for bbox-token IoU reward in pruning GRPO."},
     )

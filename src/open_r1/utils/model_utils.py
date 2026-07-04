@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizer
@@ -36,6 +38,103 @@ def set_vision_token_keep_ratio_on_policy(unwrapped_model: object, ratio: float)
         hosted.keep_ratio.data = float(ratio)
         return True
     return False
+
+
+_PRUNING_ADAPTOR_KEY_MARKER = "pruning_adaptor"
+
+
+def _safetensors_has_pruning_adaptor(path: str) -> bool:
+    try:
+        from safetensors import safe_open
+
+        with safe_open(path, framework="pt") as handle:
+            return any(_PRUNING_ADAPTOR_KEY_MARKER in key for key in handle.keys())
+    except Exception:
+        logger.warning("Failed to inspect safetensors checkpoint: %s", path, exc_info=True)
+        return False
+
+
+def checkpoint_has_pruning_adaptor_weights(model_path: str) -> bool:
+    """Return True when ``model_path`` contains saved ``pruning_adaptor`` weights."""
+    if not model_path or not os.path.isdir(model_path):
+        return False
+
+    index_path = os.path.join(model_path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path, encoding="utf-8") as handle:
+            weight_map = json.load(handle).get("weight_map", {})
+        return any(_PRUNING_ADAPTOR_KEY_MARKER in key for key in weight_map)
+
+    single_path = os.path.join(model_path, "model.safetensors")
+    if os.path.isfile(single_path):
+        return _safetensors_has_pruning_adaptor(single_path)
+
+    for name in sorted(os.listdir(model_path)):
+        if name.endswith(".safetensors") and name.startswith("model-"):
+            if _safetensors_has_pruning_adaptor(os.path.join(model_path, name)):
+                return True
+
+    bin_path = os.path.join(model_path, "pytorch_model.bin")
+    if os.path.isfile(bin_path):
+        try:
+            state_dict = torch.load(bin_path, map_location="cpu", weights_only=True)
+            return any(_PRUNING_ADAPTOR_KEY_MARKER in key for key in state_dict)
+        except Exception:
+            logger.warning("Failed to inspect pytorch checkpoint: %s", bin_path, exc_info=True)
+
+    return False
+
+
+def reset_pruning_adaptor(model: object) -> None:
+    """Randomly initialize ``pruning_adaptor`` for training from a base checkpoint."""
+    core = getattr(model, "model", None)
+    pruning_adaptor = getattr(core, "pruning_adaptor", None)
+    if pruning_adaptor is None:
+        return
+
+    with torch.no_grad():
+        for block in pruning_adaptor.blocks:
+            for proj in (block.self_q, block.self_k, block.self_v, block.cross_k, block.cross_v):
+                torch.nn.init.xavier_uniform_(proj.weight)
+
+        torch.nn.init.zeros_(pruning_adaptor.out_proj.weight)
+        torch.nn.init.zeros_(pruning_adaptor.out_proj.bias)
+
+
+def maybe_init_pruning_adaptor(
+    model: object,
+    model_path: str,
+    init_pruning_adaptor: bool | None = None,
+) -> None:
+    """
+    Initialize ``pruning_adaptor`` unless loading trained weights from SFT/GRPO checkpoints.
+
+    ``init_pruning_adaptor``:
+      - ``True``: always reinitialize
+      - ``False``: keep loaded weights
+      - ``None``: auto-detect from checkpoint contents
+    """
+    if init_pruning_adaptor is False:
+        logger.info("Skipping pruning_adaptor reinitialization (init_pruning_adaptor=False).")
+        return
+
+    has_trained_weights = checkpoint_has_pruning_adaptor_weights(model_path)
+    if init_pruning_adaptor is None and has_trained_weights:
+        logger.info(
+            "Detected pruning_adaptor weights in %s; keeping loaded checkpoint weights.",
+            model_path,
+        )
+        return
+
+    if init_pruning_adaptor is None:
+        logger.info(
+            "No pruning_adaptor weights found in %s; reinitializing pruning_adaptor.",
+            model_path,
+        )
+    else:
+        logger.info("Reinitializing pruning_adaptor (init_pruning_adaptor=True).")
+
+    reset_pruning_adaptor(model)
 
 
 def configure_pruning_adaptor_only_training(model: object, enabled: bool = True) -> bool:

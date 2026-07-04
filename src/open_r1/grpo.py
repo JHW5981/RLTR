@@ -2,16 +2,16 @@ import logging
 import os
 import sys
 
-import torch
 import datasets
 import transformers
 from transformers import set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
-from dataset import prepare_refcoco_grpo_vl_dataset, prepare_mme_grpo_vl_dataset, prepare_sharegpt4v_grpo_vl_dataset
+from dataset import prepare_refcoco_grpo_vl_dataset, prepare_mme_grpo_vl_dataset, prepare_sharegpt4v_grpo_vl_dataset, prepare_mix_norm_grpo_vl_dataset
 from open_r1.configs import GRPOConfig, GRPOScriptArguments, RLTRModelConfig
 from open_r1.rewards import get_reward_funcs
 from open_r1.utils import get_model, get_tokenizer
+from open_r1.utils.model_utils import maybe_init_pruning_adaptor
 from open_r1.utils.callbacks import VisionTokenKeepRatioAnnealCallback, get_callbacks
 from open_r1.utils.wandb_logging import init_wandb_training
 from open_r1.grpo_trainer import GRPOTrainer
@@ -57,7 +57,9 @@ def main(script_args, training_args, model_args):
     if "wandb" in training_args.report_to:
         init_wandb_training(training_args)
 
-    if "mme" in script_args.dataset_name.lower():
+    if getattr(script_args, "dataset_mixture", None) is not None and "mix_norm" in str(script_args.dataset_name).lower():
+        dataset = prepare_mix_norm_grpo_vl_dataset(script_args, training_args, logger)
+    elif "mme" in script_args.dataset_name.lower():
         dataset = prepare_mme_grpo_vl_dataset(script_args, training_args, logger)
     elif "sharegpt4v" in script_args.dataset_name.lower():
         dataset = prepare_sharegpt4v_grpo_vl_dataset(script_args, training_args, logger)
@@ -76,16 +78,12 @@ def main(script_args, training_args, model_args):
     ##############
     logger.info("*** Loading model ***")
     model = get_model(model_args, training_args)
-    # 训练时需要重新初始化，不训练的时候不需要
-    # from_pretrain会把pruning_adaptor的权重变得不可知（还可能有nan），这里手动再初始化一遍
-    pruning_adaptor = model.model.pruning_adaptor
-    with torch.no_grad():
-        for block in pruning_adaptor.blocks:
-            for proj in (block.self_q, block.self_k, block.self_v, block.cross_k, block.cross_v):
-                torch.nn.init.xavier_uniform_(proj.weight)
-
-        torch.nn.init.zeros_(pruning_adaptor.out_proj.weight)
-        torch.nn.init.zeros_(pruning_adaptor.out_proj.bias)
+    # Base checkpoints need manual reinit; SFT/GRPO checkpoints keep loaded pruning_adaptor weights.
+    maybe_init_pruning_adaptor(
+        model,
+        model_args.model_name_or_path,
+        init_pruning_adaptor=getattr(training_args, "init_pruning_adaptor", None),
+    )
     logger.info(f"*** RLTR Keep Ratio is {model.model.keep_ratio}***")
 
     # Get reward functions from the registry

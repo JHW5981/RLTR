@@ -23,6 +23,8 @@ from difflib import SequenceMatcher
 from functools import partial, update_wrapper
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
 
+import torch
+
 from latex2sympy2_extended import NormalizationConfig
 from math_verify import LatexExtractionConfig, parse, verify
 
@@ -134,6 +136,119 @@ def rltr_match_reward(
         rewards.append(best if pred_n else 0.0)
 
     return rewards
+
+
+PRUNING_CONTEXT_REWARD_NAMES = frozenset({"bbox_iou"})
+
+
+def bbox_iou_reward(
+    solutions: Sequence[Union[str, Sequence[str]]],
+    completions: List[str],
+    inputs: Optional[list[dict[str, Any]]] = None,
+    visual_mask_rows: Optional[torch.Tensor] = None,
+    imb_full: Optional[torch.Tensor] = None,
+    image_grid_thw: Optional[torch.Tensor] = None,
+    num_generations: Optional[int] = None,
+    **kwargs,
+) -> List[Optional[float]]:
+    """
+    IoU between pruned visual tokens and bbox-covered tokens (RefCOCO-style).
+
+    Requires pruning GRPO context (``visual_mask_rows``, ``imb_full``, etc.) passed
+    from ``GRPOTrainer._calculate_rewards(..., pruning_context=...)``.
+    """
+    del solutions, completions, kwargs
+
+    if (
+        inputs is None
+        or visual_mask_rows is None
+        or imb_full is None
+        or image_grid_thw is None
+        or num_generations is None
+    ):
+        batch_size = len(inputs) if inputs is not None else 0
+        return [0.0] * batch_size
+
+    device = visual_mask_rows.device
+    rewards: List[float] = []
+    local_batch_size = visual_mask_rows.size(0)
+
+    for row in range(local_batch_size):
+        src_idx = row // num_generations
+
+        if row < len(inputs):
+            sample = inputs[row]
+        else:
+            sample = inputs[src_idx]
+
+        bbox = sample.get("bbox", None)
+        image_size = sample.get("image_size", None)
+        image = sample.get("image", None)
+
+        if image_size is None and hasattr(image, "size"):
+            image_size = image.size
+
+        if bbox is None or image_size is None:
+            rewards.append(0.0)
+            continue
+
+        if image_grid_thw.size(0) == local_batch_size:
+            grid = image_grid_thw[row]
+        else:
+            grid = image_grid_thw[src_idx]
+
+        raw_grid_h = int(grid[-2].item())
+        raw_grid_w = int(grid[-1].item())
+
+        vis_idx = imb_full[row]
+        kept_mask = visual_mask_rows[row, vis_idx].bool()
+
+        grid_h, grid_w = raw_grid_h, raw_grid_w
+        for merge_size in (1, 2, 4, 8):
+            if (
+                raw_grid_h % merge_size == 0
+                and raw_grid_w % merge_size == 0
+                and (raw_grid_h // merge_size) * (raw_grid_w // merge_size) == kept_mask.numel()
+            ):
+                grid_h = raw_grid_h // merge_size
+                grid_w = raw_grid_w // merge_size
+                break
+
+        if isinstance(bbox, torch.Tensor):
+            box = bbox.detach().float().cpu().tolist()
+        else:
+            box = bbox
+
+        x, y, w, h = box[:4]
+        img_w, img_h = image_size
+
+        x1 = max(0.0, min(1.0, float(x) / float(img_w)))
+        y1 = max(0.0, min(1.0, float(y) / float(img_h)))
+        x2 = max(0.0, min(1.0, (float(x) + float(w)) / float(img_w)))
+        y2 = max(0.0, min(1.0, (float(y) + float(h)) / float(img_h)))
+
+        if x2 < x1:
+            x1, x2 = x2, x1
+        if y2 < y1:
+            y1, y2 = y2, y1
+
+        xs = (torch.arange(grid_w, device=device).float() + 0.5) / grid_w
+        ys = (torch.arange(grid_h, device=device).float() + 0.5) / grid_h
+        yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+        bbox_mask = ((xx >= x1) & (xx <= x2) & (yy >= y1) & (yy <= y2)).reshape(-1)
+
+        n = min(kept_mask.numel(), bbox_mask.numel())
+        kept_mask = kept_mask[:n]
+        bbox_mask = bbox_mask[:n]
+
+        inter = (kept_mask & bbox_mask).sum().float()
+        union = (kept_mask | bbox_mask).sum().float()
+        rewards.append(float((inter / union).item()) if union.item() > 0 else 0.0)
+
+    return rewards
+
+
+bbox_iou_reward.needs_pruning_context = True  # type: ignore[attr-defined]
 
 
 def accuracy_reward(completions: list[list[dict[str, str]]], solution: list[str], **kwargs) -> list[Optional[float]]:
@@ -797,6 +912,7 @@ def get_reward_funcs(script_args) -> list[Callable]:
             max_completion_len=script_args.max_completion_len,
             soft_punish_cache=script_args.soft_punish_cache,
         ),
+        "bbox_iou": bbox_iou_reward,
     }
     reward_funcs = [REWARD_FUNCS_REGISTRY[func] for func in script_args.reward_funcs]
 
