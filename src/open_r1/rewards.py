@@ -154,12 +154,16 @@ def bbox_iou_reward(
     **kwargs,
 ) -> List[Optional[float]]:
     """
-    Strict mask-level IoU reward.
+    Mask-level bbox overlap reward.
 
     Requirements:
       - target_bboxes: absolute xywh, [x, y, w, h] or [[x, y, w, h]]
       - image_size: [W, H]
       - visual_mask_rows / imb_full / image_grid_thw from pruning_context
+
+    Reward:
+      - overlap = intersection / min(kept_area, bbox_area)
+      - range: [0, 1]
     """
     del solutions, kwargs
 
@@ -188,7 +192,13 @@ def bbox_iou_reward(
 
         box = sample.get("target_bboxes", None)
 
-        if box in (None, [], "") and target_bboxes is not None:
+        box_empty = (
+            box is None
+            or (isinstance(box, str) and box == "")
+            or (isinstance(box, (list, tuple)) and len(box) == 0)
+        )
+
+        if box_empty and target_bboxes is not None:
             if row < len(target_bboxes):
                 box = target_bboxes[row]
             elif src_idx < len(target_bboxes):
@@ -214,7 +224,13 @@ def bbox_iou_reward(
 
         image_size = sample.get("image_size", None)
 
-        if image_size in (None, [], "") and image_sizes is not None:
+        image_size_empty = (
+            image_size is None
+            or (isinstance(image_size, str) and image_size == "")
+            or (isinstance(image_size, (list, tuple)) and len(image_size) == 0)
+        )
+
+        if image_size_empty and image_sizes is not None:
             if row < len(image_sizes):
                 image_size = image_sizes[row]
             elif src_idx < len(image_sizes):
@@ -240,7 +256,7 @@ def bbox_iou_reward(
             rewards.append(None)
             continue
 
-        # Strict absolute xywh -> normalized xyxy
+        # Absolute xywh -> normalized xyxy
         x1 = max(0.0, min(1.0, x / img_w))
         y1 = max(0.0, min(1.0, y / img_h))
         x2 = max(0.0, min(1.0, (x + w) / img_w))
@@ -287,12 +303,17 @@ def bbox_iou_reward(
         bbox_mask = bbox_mask[:n]
 
         inter = (kept_mask & bbox_mask).sum().float()
-        union = (kept_mask | bbox_mask).sum().float()
+        kept_area = kept_mask.sum().float()
+        bbox_area = bbox_mask.sum().float()
 
-        if union.item() <= 0:
+        min_area = torch.minimum(kept_area, bbox_area)
+
+        if kept_area.item() <= 0 or bbox_area.item() <= 0 or min_area.item() <= 0:
             rewards.append(None)
         else:
-            rewards.append(float((inter / union).item()))
+
+            reward = inter / min_area.clamp(min=1.0)
+            rewards.append(float(reward.clamp(min=0.0, max=1.0).item()))
 
     return rewards
 
