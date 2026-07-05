@@ -496,10 +496,8 @@ class VisionTokenPruningAdaptor(nn.Module):
                     sorted=True,
                 )
 
-                selected_indices_for_mask, _ = torch.sort(selected_indices)
-
                 mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
-                mask_b[selected_indices_for_mask] = True
+                mask_b[selected_indices] = True
 
                 log_prob_b = self._plackett_luce_log_prob(
                     rank_logits_scaled,
