@@ -815,12 +815,15 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             training=training,
             use_ste=use_ste,
         )
+        device = inputs_embeds.device
+        flat_mask = flat_mask.to(device=device)
         mask_dtype = flat_mask.dtype
         visual_mask_rows = torch.zeros(
             image_token_bool.shape,
             dtype=mask_dtype,
-            device=image_token_bool.device,
+            device=device,
         )
+        image_token_bool = image_token_bool.to(device=device)
         per_sample_masks = torch.split(flat_mask, [i // 4 for i in num_vis_full])
         for j in range(inputs_embeds.size(0)):
             visual_mask_rows[j, image_token_bool[j]] = per_sample_masks[j]
