@@ -489,12 +489,22 @@ class VisionTokenPruningAdaptor(nn.Module):
                 rank_logits_scaled = rank_logits_b / tau
                 gumbel_noise = -torch.log(-torch.log(torch.rand_like(rank_logits_b).clamp(min=1e-8)))
                 perturbed = rank_logits_scaled + gumbel_noise
-                _, selected_indices = torch.topk(perturbed, k, dim=0)
-                selected_indices_sorted, _ = torch.sort(selected_indices)
+                _, selected_indices = torch.topk(
+                    perturbed,
+                    k,
+                    dim=0,
+                    sorted=True,
+                )
+
+                selected_indices_for_mask, _ = torch.sort(selected_indices)
 
                 mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
-                mask_b[selected_indices_sorted] = True
-                log_prob_b = self._plackett_luce_log_prob(rank_logits_scaled, selected_indices_sorted)
+                mask_b[selected_indices_for_mask] = True
+
+                log_prob_b = self._plackett_luce_log_prob(
+                    rank_logits_scaled,
+                    selected_indices,
+                )
             else:
                 _, selected_indices = torch.topk(importance_b, k, dim=0)
                 selected_indices_sorted, _ = torch.sort(selected_indices)
