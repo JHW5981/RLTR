@@ -138,7 +138,7 @@ def rltr_match_reward(
     return rewards
 
 
-PRUNING_CONTEXT_REWARD_NAMES = frozenset({"bbox_iou"})
+PRUNING_CONTEXT_REWARD_NAMES = frozenset({"bbox_iou", "attention_consistency"})
 
 
 def bbox_iou_reward(
@@ -318,6 +318,33 @@ def bbox_iou_reward(
     return rewards
 
 bbox_iou_reward.needs_pruning_context = True  # type: ignore[attr-defined]
+
+
+def attention_consistency_reward(
+    completions: List[str],
+    attention_consistency_scores: Optional[Sequence[float]] = None,
+    **kwargs,
+) -> List[Optional[float]]:
+    """Return precomputed full-vs-masked decoder attention consistency scores from the trainer."""
+    del kwargs
+
+    if attention_consistency_scores is None:
+        return [0.0] * len(completions)
+
+    rewards: List[Optional[float]] = []
+    for idx in range(len(completions)):
+        if idx >= len(attention_consistency_scores):
+            rewards.append(None)
+            continue
+        score = attention_consistency_scores[idx]
+        if score is None:
+            rewards.append(None)
+        else:
+            rewards.append(float(score))
+    return rewards
+
+
+attention_consistency_reward.needs_pruning_context = True  # type: ignore[attr-defined]
 
 
 def accuracy_reward(completions: list[list[dict[str, str]]], solution: list[str], **kwargs) -> list[Optional[float]]:
@@ -982,6 +1009,7 @@ def get_reward_funcs(script_args) -> list[Callable]:
             soft_punish_cache=script_args.soft_punish_cache,
         ),
         "bbox_iou": bbox_iou_reward,
+        "attention_consistency": attention_consistency_reward,
     }
     reward_funcs = [REWARD_FUNCS_REGISTRY[func] for func in script_args.reward_funcs]
 

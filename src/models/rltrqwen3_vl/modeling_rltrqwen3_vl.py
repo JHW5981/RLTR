@@ -33,7 +33,7 @@ from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.processing_utils import Unpack
 from transformers.utils.generic import merge_with_config_defaults
-from transformers.utils.output_capturing import capture_outputs
+from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY, capture_outputs, maybe_install_capturing_hooks
 
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
@@ -158,7 +158,7 @@ def rltr_eager_attention_forward(
         attn_output = torch.matmul(attn_weights, value_states)
 
     attn_output = attn_output.transpose(1, 2).contiguous()
-    return attn_output, None
+    return attn_output, attn_weights
 
 
 class RLTRTextAttention(Qwen3VLTextAttention):
@@ -1218,6 +1218,11 @@ class RLTRQwen3VLForConditionalGeneration(_Qwen3VLForConditionalGeneration):
         self.model.visual.__class__ = RLTRVisionModel
         self.model.language_model.__class__ = RLTRTextModel
         _patch_rltr_text_decoder_layers(self.model.language_model)
+        _CAN_RECORD_REGISTRY[str(RLTRTextModel)] = {
+            "hidden_states": Qwen3VLTextDecoderLayer,
+            "attentions": RLTRTextAttention,
+        }
+        maybe_install_capturing_hooks(self.model.language_model)
 
         if not hasattr(self.model, "pruning_adaptor"):
             self.model.pruning_adaptor = VisionTokenPruningAdaptor(

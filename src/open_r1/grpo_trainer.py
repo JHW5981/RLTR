@@ -757,6 +757,276 @@ class GRPOTrainer(Trainer):
             "label_ids_list": label_ids_list,    # ← 可选：算 NLL 或验证用
         }
 
+    def _build_gt_teacher_forcing_batch(
+        self,
+        inputs: list[dict[str, Union[torch.Tensor, Any]]],
+        num_generations: int,
+        expected_batch_size: int,
+    ) -> dict[str, Optional[torch.Tensor]]:
+        """Build image + prompt + ground-truth answer teacher-forcing batch aligned with visual_mask_rows."""
+        g = num_generations
+        if len(inputs) == expected_batch_size:
+            unique_inputs = [inputs[i] for i in range(0, expected_batch_size, g)]
+        else:
+            unique_inputs = inputs
+
+        for sample in unique_inputs:
+            self._deserialize_messages_content_images_to_pil(sample["prompts"])
+
+        messages = [x["prompts"] for x in unique_inputs]
+        for conv in messages:
+            for msg in conv:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("text") is None:
+                            part.pop("text", None)
+                        if part.get("image") is None:
+                            part.pop("image", None)
+
+        label_texts = [x.get("answer", "") for x in unique_inputs]
+
+        # Match generate path tokenization so image placeholder count aligns with imb_full.
+        prompt_features = self.processing_class.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            padding=True,
+            padding_side="left",
+            return_tensors="pt",
+        )
+        prompt_features = super()._prepare_inputs(prompt_features)
+
+        prompt_ids = prompt_features["input_ids"]
+        prompt_attention_mask = prompt_features["attention_mask"]
+        mm_token_type_ids = prompt_features.get("mm_token_type_ids")
+        pixel_values = prompt_features["pixel_values"]
+        image_grid_thw = prompt_features["image_grid_thw"]
+
+        if pixel_values is None:
+            raise ValueError("attention consistency reward 需要 pixel_values，请检查 processor / 模板。")
+
+        if self.max_prompt_length is not None:
+            prompt_ids = prompt_ids[:, -self.max_prompt_length :]
+            prompt_attention_mask = prompt_attention_mask[:, -self.max_prompt_length :]
+            if mm_token_type_ids is not None:
+                mm_token_type_ids = mm_token_type_ids[:, -self.max_prompt_length :]
+
+        tokenizer = self.processing_class.tokenizer
+        device = self.accelerator.device
+        prompt_ids = prompt_ids.to(device)
+        prompt_attention_mask = prompt_attention_mask.to(device)
+        pixel_values = pixel_values.to(device)
+        image_grid_thw = image_grid_thw.to(device)
+        if mm_token_type_ids is not None:
+            mm_token_type_ids = mm_token_type_ids.to(device)
+
+        answer_ids_list = [
+            tokenizer(lt, add_special_tokens=False).input_ids for lt in label_texts
+        ]
+        max_answer_len = max((len(ids) for ids in answer_ids_list), default=0)
+        pad_id = tokenizer.pad_token_id
+        answer_ids = torch.full(
+            (len(unique_inputs), max_answer_len),
+            pad_id,
+            dtype=prompt_ids.dtype,
+            device=device,
+        )
+        answer_mask = torch.zeros(
+            (len(unique_inputs), max_answer_len),
+            dtype=prompt_attention_mask.dtype,
+            device=device,
+        )
+        for i, ids in enumerate(answer_ids_list):
+            if not ids:
+                continue
+            answer_ids[i, : len(ids)] = torch.tensor(ids, dtype=prompt_ids.dtype, device=device)
+            answer_mask[i, : len(ids)] = 1
+
+        input_ids = torch.cat([prompt_ids, answer_ids], dim=1)
+        attention_mask = torch.cat([prompt_attention_mask, answer_mask], dim=1)
+        if mm_token_type_ids is not None:
+            answer_mm = torch.zeros_like(answer_ids)
+            mm_token_type_ids = torch.cat([mm_token_type_ids, answer_mm], dim=1)
+
+        if g > 1:
+            num_vis_u = torch.prod(image_grid_thw, dim=1).tolist()
+            pv_chunks = torch.split(pixel_values, num_vis_u)
+            pixel_values = torch.cat([chunk for chunk in pv_chunks for _ in range(g)], dim=0)
+            input_ids = input_ids.repeat_interleave(g, dim=0)
+            attention_mask = attention_mask.repeat_interleave(g, dim=0)
+            image_grid_thw = image_grid_thw.repeat_interleave(g, dim=0)
+            if mm_token_type_ids is not None:
+                mm_token_type_ids = mm_token_type_ids.repeat_interleave(g, dim=0)
+
+        if input_ids.size(0) != expected_batch_size:
+            raise ValueError(
+                f"teacher-forcing batch 大小 {input_ids.size(0)} 与 visual_mask_rows "
+                f"batch {expected_batch_size} 不一致。"
+            )
+
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+            "mm_token_type_ids": mm_token_type_ids,
+        }
+
+    @staticmethod
+    def _build_tf_visual_mask_rows(
+        vl_core: nn.Module,
+        visual_mask_rows: torch.Tensor,
+        old_image_token_bool: torch.Tensor,
+        tf_batch: dict[str, Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        """Map prompt-length visual_mask_rows onto teacher-forcing [B, S] sequence."""
+        _, tf_image_token_bool = vl_core.build_inputs_embeds_for_pruning_policy(
+            tf_batch["input_ids"],
+            tf_batch["pixel_values"],
+            tf_batch["image_grid_thw"],
+        )
+        input_ids = tf_batch["input_ids"]
+        device = input_ids.device
+        batch_size, seq_len = input_ids.shape
+
+        tf_visual_mask_rows = torch.ones(batch_size, seq_len, dtype=torch.bool, device=device)
+        old_image_token_bool = old_image_token_bool.to(device=device, dtype=torch.bool)
+
+        for row in range(batch_size):
+            old_img = old_image_token_bool[row]
+            new_img = tf_image_token_bool[row].to(device=device, dtype=torch.bool)
+            old_vis_count = int(old_img.sum().item())
+            new_vis_count = int(new_img.sum().item())
+            if old_vis_count != new_vis_count:
+                raise RuntimeError(
+                    f"row {row}: old visual token count {old_vis_count} != "
+                    f"teacher-forcing visual token count {new_vis_count}"
+                )
+            if old_vis_count > 0:
+                old_keep = visual_mask_rows[row, old_img].to(device=device, dtype=torch.bool)
+                tf_visual_mask_rows[row, new_img] = old_keep
+
+        assert tf_visual_mask_rows.shape == input_ids.shape
+        assert tf_visual_mask_rows.dtype == torch.bool
+        assert tf_visual_mask_rows.device == input_ids.device
+        for row in range(batch_size):
+            old_count = int(old_image_token_bool[row].sum().item())
+            new_count = int(tf_image_token_bool[row].sum().item())
+            assert old_count == new_count, (
+                f"row {row}: old_image_token_bool.sum()={old_count} != "
+                f"tf_image_token_bool.sum()={new_count}"
+            )
+
+        return tf_visual_mask_rows
+
+    def _should_compute_attention_consistency(self) -> bool:
+        if "attention_consistency_reward" not in self.reward_func_names:
+            return False
+        idx = self.reward_func_names.index("attention_consistency_reward")
+        return float(self.reward_weights[idx].item()) != 0.0
+
+    def _compute_attention_consistency_rewards(
+        self,
+        model: nn.Module,
+        inputs: list[dict[str, Union[torch.Tensor, Any]]],
+        visual_mask_rows: torch.Tensor,
+        old_image_token_bool: torch.Tensor,
+        num_generations: int,
+    ) -> list[float]:
+        """Full vs masked decoder attention L2 consistency; reward = 1 / (1 + dist)."""
+        batch_size = int(visual_mask_rows.size(0))
+        if not self._should_compute_attention_consistency():
+            return [0.0] * batch_size
+
+        unwrapped_model = self.accelerator.unwrap_model(model)
+        vl_core = unwrapped_model.model
+        expected_batch_size = int(visual_mask_rows.size(0))
+
+        saved_visual_mask = vl_core.visual_mask
+        saved_trainer_flag = vl_core._pruning_masks_from_trainer
+        root_was_training = unwrapped_model.training
+
+        tf_batch = self._build_gt_teacher_forcing_batch(inputs, num_generations, expected_batch_size)
+        tf_visual_mask_rows = self._build_tf_visual_mask_rows(
+            vl_core, visual_mask_rows, old_image_token_bool, tf_batch
+        )
+        forward_kwargs: dict[str, Any] = {
+            "input_ids": tf_batch["input_ids"],
+            "attention_mask": tf_batch["attention_mask"],
+            "pixel_values": tf_batch["pixel_values"],
+            "image_grid_thw": tf_batch["image_grid_thw"],
+            "output_attentions": True,
+            "use_cache": False,
+            "rltr_disable_physical_drop": True,
+        }
+        if tf_batch.get("mm_token_type_ids") is not None:
+            forward_kwargs["mm_token_type_ids"] = tf_batch["mm_token_type_ids"]
+
+        try:
+            unwrapped_model.eval()
+            with torch.no_grad():
+                # True no-mask: visual_mask=None and skip eval-time auto mask recompute.
+                vl_core.visual_mask = None
+                vl_core._pruning_masks_from_trainer = True
+                full_outputs = unwrapped_model(**forward_kwargs)
+
+                vl_core.visual_mask = tf_visual_mask_rows
+                vl_core._pruning_masks_from_trainer = True
+                mask_outputs = unwrapped_model(**forward_kwargs)
+
+            if full_outputs.attentions is None or mask_outputs.attentions is None:
+                raise RuntimeError(
+                    "attention consistency reward 需要 outputs.attentions，但 forward 返回 None。"
+                )
+
+            full_attn = full_outputs.attentions[-1]
+            mask_attn = mask_outputs.attentions[-1]
+            seq_len = tf_batch["input_ids"].shape[1]
+
+            if full_attn is None or mask_attn is None:
+                raise RuntimeError("最后一层 decoder attention 为 None。")
+            if full_attn.shape != mask_attn.shape:
+                raise RuntimeError(
+                    f"full/mask attention shape 不一致: {tuple(full_attn.shape)} vs {tuple(mask_attn.shape)}"
+                )
+            if full_attn.ndim != 4:
+                raise RuntimeError(f"期望 4D attention，得到 ndim={full_attn.ndim}")
+            assert full_attn.shape[-1] == mask_attn.shape[-1] == seq_len
+            assert full_attn.shape[-2] == seq_len
+
+            full_score = full_attn.float().mean(dim=1).mean(dim=-2)
+            mask_score = mask_attn.float().mean(dim=1).mean(dim=-2)
+            dist = torch.norm(full_score - mask_score, p=2, dim=-1)
+            rewards = 1.0 / (1.0 + dist)
+
+            if (
+                self.accelerator.is_main_process
+                and getattr(self, "_attn_consistency_debug_print_count", 0) < 3
+            ):
+                print(
+                    f"[attention_consistency] tf_mask={tuple(tf_visual_mask_rows.shape)} "
+                    f"full_attn={tuple(full_attn.shape)} "
+                    f"score={tuple(full_score.shape)} dist_mean={dist.mean().item():.4f} "
+                    f"reward_mean={rewards.mean().item():.4f}",
+                    flush=True,
+                )
+                self._attn_consistency_debug_print_count = (
+                    getattr(self, "_attn_consistency_debug_print_count", 0) + 1
+                )
+
+            return rewards.detach().cpu().tolist()
+        finally:
+            vl_core.visual_mask = saved_visual_mask
+            vl_core._pruning_masks_from_trainer = saved_trainer_flag
+            if root_was_training:
+                unwrapped_model.train()
+            else:
+                unwrapped_model.eval()
+
 
     @profiling_decorator
     def _prepare_inputs(
@@ -1017,6 +1287,13 @@ class GRPOTrainer(Trainer):
         attention_mask = torch.cat([prompt_attention_mask, completion_mask], dim=1)
 
         completions_text = self.processing_class.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+        attention_consistency_scores = self._compute_attention_consistency_rewards(
+            self.model,
+            inputs,
+            visual_mask_rows,
+            imb_full,
+            self.num_generations,
+        )
         rewards_per_func = self._calculate_rewards(
             inputs,
             completions_text,
@@ -1027,6 +1304,7 @@ class GRPOTrainer(Trainer):
                 "imb_full": imb_full,
                 "image_grid_thw": image_grid_thw,
                 "num_generations": self.num_generations,
+                "attention_consistency_scores": attention_consistency_scores,
             },
         )
 
