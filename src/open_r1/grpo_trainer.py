@@ -1,3 +1,4 @@
+import math
 import os
 import textwrap
 import warnings
@@ -70,6 +71,114 @@ if is_wandb_available():
 # rewards. When it's a string, it's a model ID, so it's loaded as a pretrained model.
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
+
+
+def _infer_merged_grid_hw(grid_thw_b: torch.Tensor, num_vis: int) -> tuple[int, int, int]:
+    """Infer merged visual-token grid (T, H, W) from Qwen-style image_grid_thw."""
+    t, h, w = [int(x) for x in grid_thw_b.detach().cpu().tolist()]
+
+    for merge in (2, 4, 1, 8):
+        if h % merge == 0 and w % merge == 0:
+            gh, gw = h // merge, w // merge
+            if t * gh * gw == num_vis:
+                return t, gh, gw
+
+    # Fallback for unexpected grids: choose a factorization close to the raw aspect.
+    best = None
+    target_aspect = w / max(h, 1)
+    for gh in range(1, int(math.sqrt(max(num_vis, 1))) + 2):
+        if num_vis % gh != 0:
+            continue
+        gw = num_vis // gh
+        err = abs((gw / max(gh, 1)) - target_aspect)
+        if best is None or err < best[0]:
+            best = (err, gh, gw)
+    if best is None:
+        return 1, 1, max(1, num_vis)
+    return 1, int(best[1]), int(best[2])
+
+
+def _build_region_pool_mask(
+    importance_b: torch.Tensor,
+    grid_thw_b: torch.Tensor,
+    pool_ratio: float = 0.25,
+    max_regions_per_side: int = 4,
+    candidates_per_region: int = 2,
+) -> torch.Tensor:
+    """Build a spatial candidate pool by selecting high-score tokens per grid region.
+
+    This is a candidate pool, not a hard keep mask. compute_mask() samples from it.
+    """
+    device = importance_b.device
+    num_vis = int(importance_b.numel())
+    t, gh, gw = _infer_merged_grid_hw(grid_thw_b, num_vis)
+
+    pool_ratio = max(0.0, min(1.0, float(pool_ratio)))
+    pool_budget = max(1, int(round(num_vis * pool_ratio))) if pool_ratio > 0 else 0
+    mask = torch.zeros(num_vis, dtype=torch.bool, device=device)
+    if pool_budget <= 0 or num_vis <= 0:
+        return mask
+
+    score = importance_b.detach()
+    r_side = max(1, min(int(max_regions_per_side), gh, gw))
+    rh, rw = r_side, r_side
+    picks = []
+
+    for ti in range(t):
+        offset = ti * gh * gw
+        for ry in range(rh):
+            y0 = int(round(ry * gh / rh))
+            y1 = int(round((ry + 1) * gh / rh))
+            y1 = max(y0 + 1, y1)
+            for rx in range(rw):
+                x0 = int(round(rx * gw / rw))
+                x1 = int(round((rx + 1) * gw / rw))
+                x1 = max(x0 + 1, x1)
+
+                idxs = []
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        if y < gh and x < gw:
+                            idx = offset + y * gw + x
+                            if idx < num_vis:
+                                idxs.append(idx)
+
+                if not idxs:
+                    continue
+
+                idx = torch.tensor(idxs, dtype=torch.long, device=device)
+                kk = min(max(1, int(candidates_per_region)), idx.numel())
+                local = idx[torch.topk(score[idx], kk).indices]
+                picks.append(local)
+
+    if picks:
+        picks = torch.cat(picks)
+        if picks.numel() > pool_budget:
+            picks = picks[torch.topk(score[picks], pool_budget).indices]
+        mask[picks] = True
+
+    return mask
+
+
+def _build_region_pool_masks(
+    importance: torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    num_vis_per_sample: list[int],
+    pool_ratio: float = 0.25,
+    max_regions_per_side: int = 4,
+    candidates_per_region: int = 2,
+) -> list[torch.Tensor]:
+    splits = torch.split(importance, [i // 4 for i in num_vis_per_sample])
+    return [
+        _build_region_pool_mask(
+            imp_b,
+            grid_b,
+            pool_ratio=pool_ratio,
+            max_regions_per_side=max_regions_per_side,
+            candidates_per_region=candidates_per_region,
+        )
+        for imp_b, grid_b in zip(splits, image_grid_thw)
+    ]
 
 class RepeatSampler(Sampler):
     """
@@ -832,12 +941,25 @@ class GRPOTrainer(Trainer):
         visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
         mask_log_probs = torch.zeros(b, device=device, dtype=importance_u.dtype)
         for gi in range(g):
+            spatial_pool_u = _build_region_pool_masks(
+                importance_u,
+                image_grid_thw_u,
+                num_vis_u,
+                pool_ratio=getattr(self.args, "spatial_pool_ratio", 0.25),
+                max_regions_per_side=getattr(self.args, "spatial_max_regions_per_side", 4),
+                candidates_per_region=getattr(self.args, "spatial_candidates_per_region", 2),
+            )
+
             flat_mask, log_p = vl_core.pruning_adaptor.compute_mask(
                 importance_u,
                 vl_core.keep_ratio,
                 num_vis_u,
                 training=self.model.training,
                 gumbel_rank_temperature=getattr(self.args, "gumbel_rank_temperature", 1.0),
+                spatial_pool_masks=spatial_pool_u,
+                spatial_quota=getattr(self.args, "spatial_quota", 0.25),
+                spatial_prior_alpha=getattr(self.args, "spatial_prior_alpha", 1.0),
+                spatial_prior_bias=getattr(self.args, "spatial_prior_bias", 1.0),
             )
             per_sample_masks = torch.split(flat_mask, [i//4 for i in num_vis_u])
             for j in range(b_uniq):
