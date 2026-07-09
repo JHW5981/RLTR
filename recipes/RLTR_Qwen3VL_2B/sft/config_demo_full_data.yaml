@@ -1,4 +1,3 @@
-# Model arguments
 model_name_or_path: /mnt/inaisfs/home/hbysci/sci_1/pretrained_weights/Qwen3-VL-2B-Instruct
 model_revision: main
 dtype: bfloat16
@@ -6,8 +5,6 @@ attn_implementation: eager
 vision_token_keep_ratio: 0.2
 pruning_adaptor_num_blocks: 4
 dataset_map_num_proc: 6
-
-# Data
 chat_template: "{%- if tools %}\n    {{- '<|im_start|>system\\n' }}\n    {%- if messages[0].role\
   \ == 'system' %}\n        {%- if messages[0].content is string %}\n            {{-\
   \ messages[0].content }}\n        {%- else %}\n            {%- for content in messages[0].content\
@@ -86,7 +83,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/textvqa_10k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -106,7 +102,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/docvqa_train
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -126,7 +121,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/gqa_debug_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -146,7 +140,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/llava80k_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -166,7 +159,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/coco_caption_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -186,7 +178,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/flickr30k_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -206,7 +197,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/sharegpt4v_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -226,7 +216,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/refcocog_val
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -246,7 +235,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/aokvqa_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -266,7 +254,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/chartqa_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -286,7 +273,6 @@ dataset_mixture:
   - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/mathvista_2k
     split: train
     columns:
-    - image
     - question
     - answer
     - fullAnswer
@@ -303,12 +289,29 @@ dataset_mixture:
     - image_path
     - image_uri
     weight: 1.0
+  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/mantis_nlvr2_val4k_mixable
+    split: validation
+    columns:
+    - question
+    - answer
+    - fullAnswer
+    - answers
+    - source
+    - sample_type
+    - reward_type
+    - image_id
+    - question_id
+    - target_bboxes
+    - support_bboxes
+    - target_object_names
+    - support_object_names
+    - image_path
+    - image_uri
+    weight: 0.5
   seed: 42
   test_split_size: 0.1
-
-# SFT trainer (only train pruning_adaptor when use_pruning_adaptor_grpo: true)
-output_dir: /mnt/inaisfs/home/hbysci/sci_1/workspace/RLTR/data/RLTR_Qwen3VL_2B-SFT-FULL-DATA-BLOCK4-ASSIT-ONLY-ARCH-NORM-RES
-run_name: rltr-sft-full-data-block4-assist-only-arch-norm-res
+output_dir: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/RLTR_Qwen3VL_2B-SFT-FULL-DATA-BLOCK4-ASSIT-ONLY-ARCH-NORM-RES-nlvr2
+run_name: rltr-sft-full-data-block4-assist-only-arch-norm-res-nlvr2
 use_pruning_adaptor_grpo: true
 ddp_find_unused_parameters: true
 bf16: true
@@ -318,7 +321,7 @@ gradient_checkpointing_kwargs:
   use_reentrant: false
 hub_model_id: Qwen3VL-2B-SFT
 hub_strategy: every_save
-learning_rate: 1.0e-4
+learning_rate: 2.0e-05
 log_level: info
 logging_first_step: true
 logging_steps: 1
@@ -332,11 +335,6 @@ num_train_epochs: 1
 per_device_eval_batch_size: 3
 per_device_train_batch_size: 3
 push_to_hub: false
-report_to:
-  - wandb
-wandb_entity: jhw15763365981
-wandb_project: rltr-full-data
-wandb_run_group: RLTR_Qwen3VL_2B-SFT
 save_total_limit: 3
 save_strategy: steps
 save_steps: 200
@@ -349,4 +347,3 @@ loss_type: chunked_nll
 warmup_ratio: 0.1
 assistant_only_loss: true
 max_grad_norm: 1.0
-learning_rate: 2.0e-5

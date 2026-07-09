@@ -1171,6 +1171,7 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             device=device,
         )
         image_token_bool = image_token_bool.to(device=device)
+<<<<<<< HEAD
         per_image_masks = list(torch.split(flat_mask, [i // 4 for i in num_vis_full]))
 
         img_ptr = 0
@@ -1186,6 +1187,69 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
 
             sample_mask = torch.cat(chunks, dim=0)
             visual_mask_rows[j, image_token_bool[j]] = sample_mask
+=======
+        # image_grid_thw is per image, while image_token_bool is per batch sample.
+        # For multi-image samples such as NLVR2, regroup image-level mask chunks
+        # back into sample-level masks before assignment.
+        image_split_sizes = [int(i) // 4 for i in num_vis_full]
+        sample_token_sizes = [int(x.item()) for x in image_token_bool.sum(dim=1)]
+
+        if sum(image_split_sizes) != int(flat_mask.numel()):
+            raise RuntimeError(
+                "[RLTR multi-image mask regroup] flat_mask length mismatch: "
+                f"flat_mask={int(flat_mask.numel())}, "
+                f"sum(image_split_sizes)={sum(image_split_sizes)}, "
+                f"image_split_sizes={image_split_sizes}, "
+                f"sample_token_sizes={sample_token_sizes}, "
+                f"image_grid_thw={image_grid_thw.detach().cpu().tolist() if image_grid_thw is not None else None}"
+            )
+
+        image_level_masks = list(torch.split(flat_mask, image_split_sizes))
+        per_sample_masks = []
+        ptr = 0
+
+        for sample_idx, expected in enumerate(sample_token_sizes):
+            cur_masks = []
+            cur_total = 0
+
+            while ptr < len(image_level_masks) and cur_total < expected:
+                cur_masks.append(image_level_masks[ptr])
+                cur_total += int(image_level_masks[ptr].numel())
+                ptr += 1
+
+            if cur_total != expected:
+                raise RuntimeError(
+                    "[RLTR multi-image mask regroup] sample length mismatch: "
+                    f"sample_idx={sample_idx}, expected={expected}, collected={cur_total}, "
+                    f"ptr={ptr}, image_split_sizes={image_split_sizes}, "
+                    f"sample_token_sizes={sample_token_sizes}, "
+                    f"image_grid_thw={image_grid_thw.detach().cpu().tolist() if image_grid_thw is not None else None}"
+                )
+
+            per_sample_masks.append(torch.cat(cur_masks, dim=0))
+
+        if ptr != len(image_level_masks):
+            raise RuntimeError(
+                "[RLTR multi-image mask regroup] unused image chunks: "
+                f"ptr={ptr}, num_image_chunks={len(image_level_masks)}, "
+                f"image_split_sizes={image_split_sizes}, "
+                f"sample_token_sizes={sample_token_sizes}, "
+                f"image_grid_thw={image_grid_thw.detach().cpu().tolist() if image_grid_thw is not None else None}"
+            )
+
+        for j in range(inputs_embeds.size(0)):
+            target_len = int(image_token_bool[j].sum().item())
+            mask_len = int(per_sample_masks[j].numel())
+            if mask_len != target_len:
+                raise RuntimeError(
+                    "[RLTR multi-image mask assignment] length mismatch: "
+                    f"sample={j}, target_len={target_len}, mask_len={mask_len}, "
+                    f"image_split_sizes={image_split_sizes}, "
+                    f"sample_token_sizes={sample_token_sizes}, "
+                    f"image_grid_thw={image_grid_thw.detach().cpu().tolist() if image_grid_thw is not None else None}"
+                )
+            visual_mask_rows[j, image_token_bool[j]] = per_sample_masks[j]
+>>>>>>> 9f5c2c4 (Add NLVR2 multi-image support for full mix training)
         with torch.no_grad():
             selected = visual_mask_rows[image_token_bool].detach().float()
             stats = getattr(self, "_rltr_last_pruning_stats", {})

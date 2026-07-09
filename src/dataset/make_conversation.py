@@ -284,6 +284,11 @@ def _build_mix_norm_question(example: dict, prompt_column: str = "question") -> 
     sample_type = str(example.get("sample_type", "") or "").lower()
     reward_type = str(example.get("reward_type", "") or "").lower()
 
+    # Mantis/NLVR2 already stores the exact user prompt.
+    # Do not append extra instructions, do not remove <image>, do not rewrite Options.
+    if "mantis" in source or "nlvr2" in source or "multi_image_mcqa" in sample_type:
+        return question_raw
+
     if "docvqa" in source or "document" in sample_type:
         return question_raw + "\nAnswer the question using a short word or phrase from the document."
 
@@ -350,6 +355,63 @@ def _mix_norm_get_image_path(example: dict) -> str | None:
     return image_value
 
 
+
+
+def _mix_norm_get_image_paths(example: dict) -> list[str]:
+    """
+    Return one or more local image paths from MIX_NORM fields.
+
+    Keep _mix_norm_get_image_path unchanged for old single-image code.
+    This helper is for multi-image rows such as Mantis NLVR2.
+    """
+    value = example.get("image_path")
+    if value is None or str(value).strip() == "":
+        value = example.get("image_uri")
+
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+
+    def clean(x) -> str:
+        if x is None:
+            return ""
+        p = str(x).strip()
+        if p.startswith("file://"):
+            p = p[len("file://"):]
+        return p
+
+    if isinstance(value, (list, tuple)):
+        return [clean(x) for x in value if clean(x)]
+
+    p = clean(value)
+    if p:
+        return [p]
+
+    image_value = example.get("image")
+    if hasattr(image_value, "tolist"):
+        image_value = image_value.tolist()
+
+    if isinstance(image_value, (list, tuple)):
+        paths = []
+        for x in image_value:
+            if isinstance(x, str):
+                p = clean(x)
+                if p:
+                    paths.append(p)
+            elif isinstance(x, dict) and x.get("path"):
+                p = clean(x.get("path"))
+                if p:
+                    paths.append(p)
+        return paths
+
+    if isinstance(image_value, str):
+        p = clean(image_value)
+        return [p] if p else []
+
+    if isinstance(image_value, dict) and image_value.get("path"):
+        p = clean(image_value.get("path"))
+        return [p] if p else []
+
+    return []
 def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") -> dict:
     """
     Generic prompt builder for MIX_NORM_PATHIMG.
@@ -395,16 +457,16 @@ def convert_mix_norm_to_sft(
     """
     Convert MIX_NORM_PATHIMG row to TRL VLM SFT format.
 
-    SFT format:
-        messages + image
+    This function always emits an "images" column:
+    - single-image rows: images = [path]
+    - multi-image rows: images = [path0, path1, ...]
 
-    Important:
-    - messages only contain {"type": "image"} placeholder
-    - actual image path is stored in the separate "image" column
+    Using one unified output column avoids Arrow schema mismatch when a full MIX
+    contains both single-image and multi-image samples.
     """
     question = _build_mix_norm_question(example, prompt_column=prompt_column)
     answer = _mix_norm_get_answer(example)
-    image_path = _mix_norm_get_image_path(example)
+    image_paths = _mix_norm_get_image_paths(example)
 
     messages = []
 
@@ -416,11 +478,13 @@ def convert_mix_norm_to_sft(
             }
         )
 
+    image_items = [{"type": "image"} for _ in image_paths] if image_paths else [{"type": "image"}]
+
     messages.append(
         {
             "role": "user",
             "content": [
-                {"type": "image"},
+                *image_items,
                 {"type": "text", "text": question},
             ],
         }
@@ -435,6 +499,6 @@ def convert_mix_norm_to_sft(
 
     return {
         "messages": messages,
-        "image": image_path,
+        "images": image_paths,
     }
 

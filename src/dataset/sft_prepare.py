@@ -14,6 +14,7 @@ from dataset.make_conversation import (
     convert_mix_norm_to_sft,
     _mix_norm_get_answer,
     _mix_norm_get_image_path,
+    _mix_norm_get_image_paths,
 )
 from open_r1.configs import ScriptArguments, SFTConfig
 from open_r1.utils import get_dataset
@@ -26,11 +27,11 @@ def _test_split_size(script_args: ScriptArguments, default: float = 0.2) -> floa
 
 
 def _cast_image_columns(dataset: Dataset) -> Dataset:
-    sample = dataset[0]
-    if "images" in sample:
-        return dataset.cast_column("images", Sequence(Image()))
-    return dataset.cast_column("image", Image())
-
+    if "image" in dataset.column_names:
+        dataset = dataset.cast_column("image", Image())
+    if "images" in dataset.column_names:
+        dataset = dataset.cast_column("images", Sequence(Image()))
+    return dataset
 
 def prepare_sharegpt4v_sft_dataset(
     script_args: ScriptArguments,
@@ -79,10 +80,14 @@ def prepare_sharegpt4v_sft_dataset(
 
 
 def _valid_mix_norm_sft_example(example: dict) -> bool:
-    image_path = _mix_norm_get_image_path(example)
+    image_paths = _mix_norm_get_image_paths(example)
     answer = _mix_norm_get_answer(example)
-    return bool(image_path and os.path.isfile(str(image_path)) and answer)
 
+    return bool(
+        image_paths
+        and all(os.path.isfile(str(p)) for p in image_paths)
+        and answer
+    )
 
 def prepare_mixture_sft_dataset(
     script_args: ScriptArguments,
