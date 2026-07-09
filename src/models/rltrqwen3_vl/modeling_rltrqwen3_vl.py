@@ -1171,7 +1171,7 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             device=device,
         )
         image_token_bool = image_token_bool.to(device=device)
-<<<<<<< HEAD
+
         per_image_masks = list(torch.split(flat_mask, [i // 4 for i in num_vis_full]))
 
         img_ptr = 0
@@ -1187,7 +1187,7 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
 
             sample_mask = torch.cat(chunks, dim=0)
             visual_mask_rows[j, image_token_bool[j]] = sample_mask
-=======
+
         # image_grid_thw is per image, while image_token_bool is per batch sample.
         # For multi-image samples such as NLVR2, regroup image-level mask chunks
         # back into sample-level masks before assignment.
@@ -1249,7 +1249,6 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
                     f"image_grid_thw={image_grid_thw.detach().cpu().tolist() if image_grid_thw is not None else None}"
                 )
             visual_mask_rows[j, image_token_bool[j]] = per_sample_masks[j]
->>>>>>> 9f5c2c4 (Add NLVR2 multi-image support for full mix training)
         with torch.no_grad():
             selected = visual_mask_rows[image_token_bool].detach().float()
             stats = getattr(self, "_rltr_last_pruning_stats", {})

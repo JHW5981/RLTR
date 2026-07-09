@@ -924,12 +924,55 @@ class GRPOTrainer(Trainer):
         b_uniq = b // g
 
         root = self.accelerator.unwrap_model(self.model)
-        num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()
-        num_vis_u = [num_vis_full[j] for j in range(0, b, g)]
-        input_ids_u = torch.stack([input_ids[j] for j in range(0, b, g)], dim=0)
-        pixel_values_u = torch.split(pixel_values, num_vis_full)
-        pixel_values_u = torch.cat([pixel_values_u[j] for j in range(0, b, g)])
-        image_grid_thw_u = torch.stack([image_grid_thw[j] for j in range(0, b, g)], dim=0)
+
+        # image_grid_thw is image-level, while input_ids/messages are sample-level.
+        # For multi-image samples such as NLVR2, one sample row may correspond to
+        # multiple consecutive image_grid_thw rows and pixel_values chunks.
+        num_vis_full = [int(x) for x in torch.prod(image_grid_thw, dim=1).tolist()]
+
+        def _count_images_in_conv(conv):
+            count = 0
+            for msg in conv:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image":
+                        count += 1
+            return count
+
+        row_image_counts = [_count_images_in_conv(conv) for conv in messages]
+        if sum(row_image_counts) != int(image_grid_thw.size(0)):
+            raise RuntimeError(
+                "[GRPO multi-image regroup] image count mismatch: "
+                f"sum(row_image_counts)={sum(row_image_counts)}, "
+                f"image_grid_thw_rows={int(image_grid_thw.size(0))}, "
+                f"row_image_counts={row_image_counts}"
+            )
+
+        image_pixel_chunks = list(torch.split(pixel_values, num_vis_full))
+        row_to_image_indices = []
+        ptr = 0
+        for c in row_image_counts:
+            row_to_image_indices.append(list(range(ptr, ptr + c)))
+            ptr += c
+
+        uniq_rows = list(range(0, b, g))
+        input_ids_u = torch.stack([input_ids[j] for j in uniq_rows], dim=0)
+
+        selected_image_indices = []
+        uniq_image_counts = []
+        for row in uniq_rows:
+            inds = row_to_image_indices[row]
+            selected_image_indices.extend(inds)
+            uniq_image_counts.append(len(inds))
+
+        if len(selected_image_indices) == 0:
+            raise RuntimeError("[GRPO multi-image regroup] no selected images for unique prompts")
+
+        pixel_values_u = torch.cat([image_pixel_chunks[k] for k in selected_image_indices], dim=0)
+        image_grid_thw_u = torch.stack([image_grid_thw[k] for k in selected_image_indices], dim=0)
+        num_vis_u = [num_vis_full[k] for k in selected_image_indices]
 
         vl_core = root.model
         importance_u, imb_u = vl_core.compute_pruning_importance(
@@ -961,12 +1004,44 @@ class GRPOTrainer(Trainer):
                 spatial_prior_alpha=getattr(self.args, "spatial_prior_alpha", 1.0),
                 spatial_prior_bias=getattr(self.args, "spatial_prior_bias", 1.0),
             )
-            per_sample_masks = torch.split(flat_mask, [i//4 for i in num_vis_u])
+            # compute_mask operates over image-level chunks. Regroup image-level
+            # mask chunks back into sample-level masks for multi-image samples.
+            image_mask_chunks = list(torch.split(flat_mask, [int(i) // 4 for i in num_vis_u]))
+
+            per_sample_masks = []
+            per_sample_logps = []
+            ptr = 0
+            for img_count in uniq_image_counts:
+                cur_chunks = image_mask_chunks[ptr : ptr + img_count]
+                if len(cur_chunks) != img_count:
+                    raise RuntimeError(
+                        "[GRPO multi-image mask regroup] not enough image mask chunks: "
+                        f"ptr={ptr}, img_count={img_count}, total_chunks={len(image_mask_chunks)}"
+                    )
+                per_sample_masks.append(torch.cat(cur_chunks, dim=0))
+                per_sample_logps.append(log_p[ptr : ptr + img_count].sum())
+                ptr += img_count
+
+            if ptr != len(image_mask_chunks):
+                raise RuntimeError(
+                    "[GRPO multi-image mask regroup] unused image mask chunks: "
+                    f"ptr={ptr}, total_chunks={len(image_mask_chunks)}, "
+                    f"uniq_image_counts={uniq_image_counts}"
+                )
+
             for j in range(b_uniq):
                 row = j * g + gi
                 vis_idx = imb_full[row]
+                if int(vis_idx.sum().item()) != int(per_sample_masks[j].numel()):
+                    raise RuntimeError(
+                        "[GRPO multi-image mask assignment] length mismatch: "
+                        f"sample={j}, image_tokens={int(vis_idx.sum().item())}, "
+                        f"mask_len={int(per_sample_masks[j].numel())}, "
+                        f"uniq_image_counts={uniq_image_counts}, "
+                        f"num_vis_u={num_vis_u}"
+                    )
                 visual_mask_rows[row, vis_idx] = per_sample_masks[j]
-                mask_log_probs[row] = log_p[j]
+                mask_log_probs[row] = per_sample_logps[j]
 
         vl_core._pruning_masks_from_trainer = True
         vl_core.visual_mask = visual_mask_rows

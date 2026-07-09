@@ -14,6 +14,7 @@ from dataset.make_conversation import (
     _make_conversation_auto_mix,
     _mix_norm_get_answer,
     _mix_norm_get_image_path,
+    _mix_norm_get_image_paths,
 )
 
 from open_r1.configs import GRPOConfig, GRPOScriptArguments
@@ -61,6 +62,7 @@ def _keep_mix_norm_grpo_columns_only(dataset):
         "question",
         "answer",
         "image_path",
+        "image_paths",
         "source",
         "image_size",
         "sample_type",
@@ -225,10 +227,14 @@ def prepare_mix_norm_grpo_vl_dataset(
     def mapper(example):
         converted = _make_conversation_auto_mix(example, prompt_column=prompt_column)
         answer = _mix_norm_get_answer(example)
-        image_path = _mix_norm_get_image_path(example)
+        image_paths = _mix_norm_get_image_paths(example)
+        image_path = image_paths[0] if image_paths else ""
 
         converted["answer"] = answer
+        # Keep old single-path field for existing reward/logging code.
         converted["image_path"] = image_path or ""
+        # Multi-image field for validation/debug.
+        converted["image_paths"] = image_paths
         converted["source"] = str(example.get("source", "") or "")
         converted["sample_type"] = str(example.get("sample_type", "") or "")
         converted["reward_type"] = str(example.get("reward_type", "") or "")
@@ -238,12 +244,22 @@ def prepare_mix_norm_grpo_vl_dataset(
         return converted
 
     def valid(example):
+        image_paths = example.get("image_paths", None)
+        if image_paths is None:
+            image_paths = []
+        if hasattr(image_paths, "tolist"):
+            image_paths = image_paths.tolist()
+        if not isinstance(image_paths, (list, tuple)):
+            image_paths = [str(example.get("image_path", "")).strip()]
+
+        image_paths = [str(p).strip() for p in image_paths if str(p).strip()]
+
         return (
             isinstance(example.get("prompts"), list)
             and len(example["prompts"]) > 0
             and str(example.get("answer", "")).strip() != ""
-            and str(example.get("image_path", "")).strip() != ""
-            and os.path.isfile(str(example.get("image_path", "")))
+            and len(image_paths) > 0
+            and all(os.path.isfile(str(p)) for p in image_paths)
         )
 
     map_kw = {}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import json
 import PIL
 from PIL import ImageDraw
 from PIL.Image import Image
@@ -342,27 +343,24 @@ def _mix_norm_get_answer(example: dict) -> str:
 
 
 def _mix_norm_get_image_path(example: dict) -> str | None:
-    """Get absolute local image path from MIX_NORM fields."""
-    image_value = example.get("image_path") or example.get("image_uri")
+    """
+    Backward-compatible single-image helper.
 
-    if image_value is None or str(image_value).strip() == "":
-        return None
-
-    image_value = str(image_value).strip()
-    if image_value.startswith("file://"):
-        image_value = image_value[len("file://"):]
-
-    return image_value
-
-
-
+    For multi-image rows, return the first image path so old single-image code
+    does not receive a list/JSON-list string as a fake filename.
+    """
+    paths = _mix_norm_get_image_paths(example)
+    return paths[0] if paths else None
 
 def _mix_norm_get_image_paths(example: dict) -> list[str]:
     """
     Return one or more local image paths from MIX_NORM fields.
 
-    Keep _mix_norm_get_image_path unchanged for old single-image code.
-    This helper is for multi-image rows such as Mantis NLVR2.
+    Supports:
+    - single path string
+    - list/tuple/np-array path list
+    - JSON string list, e.g. '["/a.jpg", "/b.jpg"]'
+    - file:// prefix
     """
     value = example.get("image_path")
     if value is None or str(value).strip() == "":
@@ -379,39 +377,40 @@ def _mix_norm_get_image_paths(example: dict) -> list[str]:
             p = p[len("file://"):]
         return p
 
-    if isinstance(value, (list, tuple)):
-        return [clean(x) for x in value if clean(x)]
+    def normalize(v) -> list[str]:
+        if v is None:
+            return []
 
-    p = clean(value)
-    if p:
+        if hasattr(v, "tolist"):
+            v = v.tolist()
+
+        if isinstance(v, (list, tuple)):
+            return [clean(x) for x in v if clean(x)]
+
+        p = clean(v)
+        if not p:
+            return []
+
+        # MIXABLE NLVR2 may store multi-image paths as a JSON string.
+        if p.startswith("[") and p.endswith("]"):
+            try:
+                loaded = json.loads(p)
+                if isinstance(loaded, (list, tuple)):
+                    return [clean(x) for x in loaded if clean(x)]
+            except Exception:
+                pass
+
         return [p]
 
-    image_value = example.get("image")
-    if hasattr(image_value, "tolist"):
-        image_value = image_value.tolist()
-
-    if isinstance(image_value, (list, tuple)):
-        paths = []
-        for x in image_value:
-            if isinstance(x, str):
-                p = clean(x)
-                if p:
-                    paths.append(p)
-            elif isinstance(x, dict) and x.get("path"):
-                p = clean(x.get("path"))
-                if p:
-                    paths.append(p)
+    paths = normalize(value)
+    if paths:
         return paths
 
-    if isinstance(image_value, str):
-        p = clean(image_value)
-        return [p] if p else []
-
+    image_value = example.get("image")
     if isinstance(image_value, dict) and image_value.get("path"):
-        p = clean(image_value.get("path"))
-        return [p] if p else []
+        return normalize(image_value.get("path"))
+    return normalize(image_value)
 
-    return []
 def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") -> dict:
     """
     Generic prompt builder for MIX_NORM_PATHIMG.
@@ -419,15 +418,16 @@ def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") 
     GRPO format:
         prompts + question
 
-    The original answer column is kept by Dataset.map and used by reward funcs.
+    Supports both single-image and multi-image rows.
     """
     question = _build_mix_norm_question(example, prompt_column=prompt_column)
-    image_path = _mix_norm_get_image_path(example)
+    image_paths = _mix_norm_get_image_paths(example)
 
-    if image_path is None:
-        image_item = {"type": "image"}
-    else:
-        image_item = {"type": "image", "image": image_path}
+    image_items = (
+        [{"type": "image", "image": p} for p in image_paths]
+        if image_paths
+        else [{"type": "image"}]
+    )
 
     prompts = [
         {
@@ -437,7 +437,7 @@ def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") 
         {
             "role": "user",
             "content": [
-                image_item,
+                *image_items,
                 {"type": "text", "text": question},
             ],
         },
@@ -447,7 +447,6 @@ def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") 
         "prompts": prompts,
         "question": question,
     }
-
 
 def convert_mix_norm_to_sft(
     example: dict,
