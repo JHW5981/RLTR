@@ -253,7 +253,6 @@ def prepare_mix_norm_grpo_vl_dataset(
             image_paths = [str(example.get("image_path", "")).strip()]
 
         image_paths = [str(p).strip() for p in image_paths if str(p).strip()]
-
         return (
             isinstance(example.get("prompts"), list)
             and len(example["prompts"]) > 0

@@ -284,6 +284,52 @@ class GRPOConfig(trl.GRPOConfig):
             )
         },
     )
+    use_trajectory_grpo: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "If True, each GRPO completion is a multi-step trajectory: one Gumbel ranking "
+                "defines nested masks at trajectory_keep_ratios, LLM generates at each step, "
+                "and step rewards are combined with trajectory_step_reward_weights. "
+                "If False, use single keep_ratio mask sampling (default GRPO)."
+            )
+        },
+    )
+    trajectory_keep_ratios: list[float] = field(
+        default_factory=lambda: [0.5, 0.3, 0.1, 0.05],
+        metadata={
+            "help": (
+                "Keep ratios visited in order during trajectory GRPO. "
+                "Masks are nested top-k subsets from one perturbed ranking."
+            )
+        },
+    )
+    trajectory_step_reward_weights: list[float] = field(
+        default_factory=lambda: [0.1, 0.2, 0.3, 0.4],
+        metadata={
+            "help": (
+                "Per-step coefficients for weighted trajectory reward. "
+                "Must match len(trajectory_keep_ratios); applied to exact-match step rewards."
+            )
+        },
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.use_trajectory_grpo:
+            ratios = self.trajectory_keep_ratios
+            weights = self.trajectory_step_reward_weights
+            if not ratios:
+                raise ValueError("trajectory_keep_ratios must be non-empty when use_trajectory_grpo=True.")
+            if len(weights) != len(ratios):
+                raise ValueError(
+                    f"trajectory_step_reward_weights length ({len(weights)}) must match "
+                    f"trajectory_keep_ratios length ({len(ratios)})."
+                )
+            if any(r <= 0 or r > 1 for r in ratios):
+                raise ValueError(f"trajectory_keep_ratios must be in (0, 1], got {ratios}.")
+            if any(w < 0 for w in weights):
+                raise ValueError(f"trajectory_step_reward_weights must be non-negative, got {weights}.")
 
 
 @dataclass

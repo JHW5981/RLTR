@@ -1,4 +1,3 @@
-import math
 import os
 import textwrap
 import warnings
@@ -71,114 +70,6 @@ if is_wandb_available():
 # rewards. When it's a string, it's a model ID, so it's loaded as a pretrained model.
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
-
-
-def _infer_merged_grid_hw(grid_thw_b: torch.Tensor, num_vis: int) -> tuple[int, int, int]:
-    """Infer merged visual-token grid (T, H, W) from Qwen-style image_grid_thw."""
-    t, h, w = [int(x) for x in grid_thw_b.detach().cpu().tolist()]
-
-    for merge in (2, 4, 1, 8):
-        if h % merge == 0 and w % merge == 0:
-            gh, gw = h // merge, w // merge
-            if t * gh * gw == num_vis:
-                return t, gh, gw
-
-    # Fallback for unexpected grids: choose a factorization close to the raw aspect.
-    best = None
-    target_aspect = w / max(h, 1)
-    for gh in range(1, int(math.sqrt(max(num_vis, 1))) + 2):
-        if num_vis % gh != 0:
-            continue
-        gw = num_vis // gh
-        err = abs((gw / max(gh, 1)) - target_aspect)
-        if best is None or err < best[0]:
-            best = (err, gh, gw)
-    if best is None:
-        return 1, 1, max(1, num_vis)
-    return 1, int(best[1]), int(best[2])
-
-
-def _build_region_pool_mask(
-    importance_b: torch.Tensor,
-    grid_thw_b: torch.Tensor,
-    pool_ratio: float = 0.25,
-    max_regions_per_side: int = 4,
-    candidates_per_region: int = 2,
-) -> torch.Tensor:
-    """Build a spatial candidate pool by selecting high-score tokens per grid region.
-
-    This is a candidate pool, not a hard keep mask. compute_mask() samples from it.
-    """
-    device = importance_b.device
-    num_vis = int(importance_b.numel())
-    t, gh, gw = _infer_merged_grid_hw(grid_thw_b, num_vis)
-
-    pool_ratio = max(0.0, min(1.0, float(pool_ratio)))
-    pool_budget = max(1, int(round(num_vis * pool_ratio))) if pool_ratio > 0 else 0
-    mask = torch.zeros(num_vis, dtype=torch.bool, device=device)
-    if pool_budget <= 0 or num_vis <= 0:
-        return mask
-
-    score = importance_b.detach()
-    r_side = max(1, min(int(max_regions_per_side), gh, gw))
-    rh, rw = r_side, r_side
-    picks = []
-
-    for ti in range(t):
-        offset = ti * gh * gw
-        for ry in range(rh):
-            y0 = int(round(ry * gh / rh))
-            y1 = int(round((ry + 1) * gh / rh))
-            y1 = max(y0 + 1, y1)
-            for rx in range(rw):
-                x0 = int(round(rx * gw / rw))
-                x1 = int(round((rx + 1) * gw / rw))
-                x1 = max(x0 + 1, x1)
-
-                idxs = []
-                for y in range(y0, y1):
-                    for x in range(x0, x1):
-                        if y < gh and x < gw:
-                            idx = offset + y * gw + x
-                            if idx < num_vis:
-                                idxs.append(idx)
-
-                if not idxs:
-                    continue
-
-                idx = torch.tensor(idxs, dtype=torch.long, device=device)
-                kk = min(max(1, int(candidates_per_region)), idx.numel())
-                local = idx[torch.topk(score[idx], kk).indices]
-                picks.append(local)
-
-    if picks:
-        picks = torch.cat(picks)
-        if picks.numel() > pool_budget:
-            picks = picks[torch.topk(score[picks], pool_budget).indices]
-        mask[picks] = True
-
-    return mask
-
-
-def _build_region_pool_masks(
-    importance: torch.Tensor,
-    image_grid_thw: torch.Tensor,
-    num_vis_per_sample: list[int],
-    pool_ratio: float = 0.25,
-    max_regions_per_side: int = 4,
-    candidates_per_region: int = 2,
-) -> list[torch.Tensor]:
-    splits = torch.split(importance, [i // 4 for i in num_vis_per_sample])
-    return [
-        _build_region_pool_mask(
-            imp_b,
-            grid_b,
-            pool_ratio=pool_ratio,
-            max_regions_per_side=max_regions_per_side,
-            candidates_per_region=candidates_per_region,
-        )
-        for imp_b, grid_b in zip(splits, image_grid_thw)
-    ]
 
 class RepeatSampler(Sampler):
     """
@@ -504,6 +395,17 @@ class GRPOTrainer(Trainer):
             raise ValueError("use_pruning_adaptor_grpo=True 但当前模型没有 pruning_adaptor。")
         self.pruning_grpo_active = bool(has_pruning if cfg_prune is None else cfg_prune)
         self._pruning_retain_backward_graph = False
+        self.use_trajectory_grpo = bool(getattr(self.args, "use_trajectory_grpo", False))
+        self.trajectory_keep_ratios = list(getattr(self.args, "trajectory_keep_ratios", [0.5, 0.3, 0.1, 0.05]))
+        self.trajectory_step_reward_weights = torch.tensor(
+            getattr(self.args, "trajectory_step_reward_weights", [0.1, 0.2, 0.3, 0.4]),
+            dtype=torch.float32,
+        )
+        if self.use_trajectory_grpo:
+            if len(self.trajectory_step_reward_weights) != len(self.trajectory_keep_ratios):
+                raise ValueError(
+                    "trajectory_step_reward_weights length must match trajectory_keep_ratios length."
+                )
         if self.pruning_grpo_active:
             if self.use_vllm:
                 raise NotImplementedError("剪枝 GRPO 当前仅支持 transformers generate，请将 use_vllm 设为 False。")
@@ -870,12 +772,11 @@ class GRPOTrainer(Trainer):
                     continue
                 part["image"] = self._to_pil_image_for_vllm(part["image"])
 
-    def _generate_and_score_completions_pruning_adaptor(
+    def _prepare_pruning_adaptor_batch(
         self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
-    ) -> dict[str, Union[torch.Tensor, Any]]:
-        """剪枝 adaptor GRPO：每个样本算一次 adaptor_delta，对 G 组生成各采样一次 mask+log_prob，再一次性 generate，损失为 -mean(A.detach() * log_prob)。"""
+    ) -> dict[str, Any]:
+        """Tokenize prompts and compute per-unique-sample pruning importance."""
         device = self.accelerator.device
-        mode = "train" if self.model.training else "eval"
 
         for sample in inputs:
             self._deserialize_messages_content_images_to_pil(sample["prompts"])
@@ -907,7 +808,6 @@ class GRPOTrainer(Trainer):
         attention_mask = inputs_features["attention_mask"]
         mm_token_type_ids = inputs_features["mm_token_type_ids"]
         pixel_values = inputs_features["pixel_values"]
-        # print(f"pixel_values shape: {pixel_values.shape}")
         image_grid_thw = inputs_features["image_grid_thw"]
 
         if pixel_values is None:
@@ -976,73 +876,43 @@ class GRPOTrainer(Trainer):
 
         vl_core = root.model
         importance_u, imb_u = vl_core.compute_pruning_importance(
-            input_ids_u, pixel_values_u, image_grid_thw_u
+            torch.stack([input_ids[j] for j in range(0, b, g)], dim=0),
+            pixel_values_u,
+            image_grid_thw_u,
         )
 
-        # imb_u每个位置重复g次
         imb_full = imb_u.repeat_interleave(g, dim=0)
-        visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
-        mask_log_probs = torch.zeros(b, device=device, dtype=importance_u.dtype)
-        for gi in range(g):
-            spatial_pool_u = _build_region_pool_masks(
-                importance_u,
-                image_grid_thw_u,
-                num_vis_u,
-                pool_ratio=getattr(self.args, "spatial_pool_ratio", 0.25),
-                max_regions_per_side=getattr(self.args, "spatial_max_regions_per_side", 4),
-                candidates_per_region=getattr(self.args, "spatial_candidates_per_region", 2),
-            )
 
-            flat_mask, log_p = vl_core.pruning_adaptor.compute_mask(
-                importance_u,
-                vl_core.keep_ratio,
-                num_vis_u,
-                training=self.model.training,
-                gumbel_rank_temperature=getattr(self.args, "gumbel_rank_temperature", 1.0),
-                spatial_pool_masks=spatial_pool_u,
-                spatial_quota=getattr(self.args, "spatial_quota", 0.25),
-                spatial_prior_alpha=getattr(self.args, "spatial_prior_alpha", 1.0),
-                spatial_prior_bias=getattr(self.args, "spatial_prior_bias", 1.0),
-            )
-            # compute_mask operates over image-level chunks. Regroup image-level
-            # mask chunks back into sample-level masks for multi-image samples.
-            image_mask_chunks = list(torch.split(flat_mask, [int(i) // 4 for i in num_vis_u]))
+        return {
+            "device": device,
+            "messages": messages,
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "mm_token_type_ids": mm_token_type_ids,
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+            "g": g,
+            "b": b,
+            "b_uniq": b_uniq,
+            "root": root,
+            "vl_core": vl_core,
+            "num_vis_u": num_vis_u,
+            "importance_u": importance_u,
+            "imb_full": imb_full,
+            "uniq_image_counts": uniq_image_counts,
+        }
 
-            per_sample_masks = []
-            per_sample_logps = []
-            ptr = 0
-            for img_count in uniq_image_counts:
-                cur_chunks = image_mask_chunks[ptr : ptr + img_count]
-                if len(cur_chunks) != img_count:
-                    raise RuntimeError(
-                        "[GRPO multi-image mask regroup] not enough image mask chunks: "
-                        f"ptr={ptr}, img_count={img_count}, total_chunks={len(image_mask_chunks)}"
-                    )
-                per_sample_masks.append(torch.cat(cur_chunks, dim=0))
-                per_sample_logps.append(log_p[ptr : ptr + img_count].sum())
-                ptr += img_count
-
-            if ptr != len(image_mask_chunks):
-                raise RuntimeError(
-                    "[GRPO multi-image mask regroup] unused image mask chunks: "
-                    f"ptr={ptr}, total_chunks={len(image_mask_chunks)}, "
-                    f"uniq_image_counts={uniq_image_counts}"
-                )
-
-            for j in range(b_uniq):
-                row = j * g + gi
-                vis_idx = imb_full[row]
-                if int(vis_idx.sum().item()) != int(per_sample_masks[j].numel()):
-                    raise RuntimeError(
-                        "[GRPO multi-image mask assignment] length mismatch: "
-                        f"sample={j}, image_tokens={int(vis_idx.sum().item())}, "
-                        f"mask_len={int(per_sample_masks[j].numel())}, "
-                        f"uniq_image_counts={uniq_image_counts}, "
-                        f"num_vis_u={num_vis_u}"
-                    )
-                visual_mask_rows[row, vis_idx] = per_sample_masks[j]
-                mask_log_probs[row] = per_sample_logps[j]
-
+    def _run_pruning_adaptor_generate(
+        self,
+        root,
+        vl_core,
+        visual_mask_rows: torch.Tensor,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        mm_token_type_ids: torch.Tensor,
+    ) -> torch.Tensor:
         vl_core._pruning_masks_from_trainer = True
         vl_core.visual_mask = visual_mask_rows
         root_was_training = root.training
@@ -1056,7 +926,7 @@ class GRPOTrainer(Trainer):
                     if self.is_fsdp_enabled
                     else nullcontext()
                 ):
-                    prompt_completion_ids = unwrapped_model.generate(
+                    return unwrapped_model.generate(
                         input_ids=input_ids,
                         attention_mask=attention_mask,
                         pixel_values=pixel_values,
@@ -1069,7 +939,13 @@ class GRPOTrainer(Trainer):
             vl_core._pruning_masks_from_trainer = False
             vl_core.visual_mask = None
 
-        prompt_length = input_ids.size(1)
+    def _decode_pruning_completions(
+        self,
+        prompt_completion_ids: torch.Tensor,
+        prompt_length: int,
+        attention_mask: torch.Tensor,
+        device: torch.device,
+    ) -> dict[str, Any]:
         prompt_ids = prompt_completion_ids[:, :prompt_length]
         completion_ids = prompt_completion_ids[:, prompt_length:]
         prompt_attention_mask = attention_mask
@@ -1081,7 +957,8 @@ class GRPOTrainer(Trainer):
         completion_mask = (sequence_indices <= eos_idx.unsqueeze(1)).int()
 
         completion_ids_list = [
-            [tid.item() for tid, m in zip(row, mask_row) if m] for row, mask_row in zip(completion_ids, completion_mask)
+            [tid.item() for tid, m in zip(row, mask_row) if m]
+            for row, mask_row in zip(completion_ids, completion_mask)
         ]
         completion_lengths = completion_mask.sum(1)
 
@@ -1089,33 +966,47 @@ class GRPOTrainer(Trainer):
             truncated_completions = ~is_eos.any(dim=1)
             completion_mask = completion_mask * (~truncated_completions).unsqueeze(1).int()
 
-        attention_mask = torch.cat([prompt_attention_mask, completion_mask], dim=1)
-
         completions_text = self.processing_class.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
-        rewards_per_func = self._calculate_rewards(
-            inputs,
-            completions_text,
-            completion_ids_list,
-            pruning_context={
-                "inputs": inputs,
-                "visual_mask_rows": visual_mask_rows,
-                "imb_full": imb_full,
-                "image_grid_thw": image_grid_thw,
-                "num_generations": self.num_generations,
-            },
-        )
+        return {
+            "prompt_ids": prompt_ids,
+            "prompt_attention_mask": prompt_attention_mask,
+            "completion_ids": completion_ids,
+            "completion_mask": completion_mask,
+            "completion_ids_list": completion_ids_list,
+            "completion_lengths": completion_lengths,
+            "is_eos": is_eos,
+            "completions_text": completions_text,
+        }
 
-        rewards = (
-            rewards_per_func
-            * self.reward_weights.to(device).unsqueeze(0)
-        ).nansum(dim=1)
+    def _finalize_pruning_adaptor_scoring(
+        self,
+        inputs: list[dict[str, Union[torch.Tensor, Any]]],
+        batch: dict[str, Any],
+        decoded: dict[str, Any],
+        visual_mask_rows: torch.Tensor,
+        mask_log_probs: torch.Tensor,
+        rewards: torch.Tensor,
+        step_rewards: Optional[list[torch.Tensor]] = None,
+    ) -> dict[str, Union[torch.Tensor, Any]]:
+        device = batch["device"]
+        mode = "train" if self.model.training else "eval"
+        g = batch["g"]
+        messages = batch["messages"]
 
-        mean_grouped_rewards = rewards.view(-1, self.num_generations).mean(dim=1)
-        std_grouped_rewards = rewards.view(-1, self.num_generations).std(dim=1)
+        prompt_ids = decoded["prompt_ids"]
+        prompt_attention_mask = decoded["prompt_attention_mask"]
+        completion_ids = decoded["completion_ids"]
+        completion_mask = decoded["completion_mask"]
+        completion_lengths = decoded["completion_lengths"]
+        is_eos = decoded["is_eos"]
+        completions_text = decoded["completions_text"]
+
+        mean_grouped_rewards = rewards.view(-1, g).mean(dim=1)
+        std_grouped_rewards = rewards.view(-1, g).std(dim=1)
         is_std_zero = torch.isclose(std_grouped_rewards, torch.zeros_like(std_grouped_rewards))
 
-        mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
-        std_grouped_rewards = std_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
+        mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(g, dim=0)
+        std_grouped_rewards = std_grouped_rewards.repeat_interleave(g, dim=0)
         advantages = rewards - mean_grouped_rewards
         if self.scale_rewards:
             advantages = advantages / (std_grouped_rewards + 1e-4)
@@ -1127,6 +1018,7 @@ class GRPOTrainer(Trainer):
         all_process_advantages = advantages.clone()
         advantages = advantages[process_slice]
 
+        attention_mask = torch.cat([prompt_attention_mask, completion_mask], dim=1)
         if mode == "train":
             self.state.num_input_tokens_seen += self.accelerator.gather(attention_mask.sum()).sum().item()
         self._metrics[mode]["num_tokens"] = [self.state.num_input_tokens_seen]
@@ -1146,20 +1038,20 @@ class GRPOTrainer(Trainer):
         self._metrics[mode]["completions/min_terminated_length"].append(term_completion_lengths.float().min().item())
         self._metrics[mode]["completions/max_terminated_length"].append(term_completion_lengths.float().max().item())
 
-        for i, reward_func_name in enumerate(self.reward_func_names):
-            mean_rewards = torch.nanmean(rewards_per_func[:, i]).item()
-            self._metrics[mode][f"rewards/{reward_func_name}/mean"].append(mean_rewards)
-            std_rewards = nanstd(rewards_per_func[:, i]).item()
-            self._metrics[mode][f"rewards/{reward_func_name}/std"].append(std_rewards)
         self._metrics[mode]["reward"].append(mean_grouped_rewards.mean().item())
         self._metrics[mode]["reward_std"].append(std_grouped_rewards.mean().item())
         self._metrics[mode]["frac_reward_zero_std"].append(is_std_zero.float().mean().item())
+        if step_rewards is not None:
+            for step_idx, (ratio, step_reward) in enumerate(
+                zip(self.trajectory_keep_ratios, step_rewards)
+            ):
+                self._metrics[mode][f"trajectory/keep_{ratio:g}/reward_mean"].append(
+                    step_reward.mean().item()
+                )
 
         prompts_text = self.processing_class.tokenizer.batch_decode(prompt_ids, skip_special_tokens=True)
         self._textual_logs["prompt"].extend(gather_object(prompts_text))
         self._textual_logs["completion"].extend(gather_object(completions_text))
-        for i, name in enumerate(self.reward_func_names):
-            self._textual_logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
         self._textual_logs["advantages"].extend(all_process_advantages.tolist())
 
         return {
@@ -1173,6 +1065,296 @@ class GRPOTrainer(Trainer):
             "ref_per_token_logps": None,
             "completions_text": completions_text,
         }
+
+    def _regroup_image_level_masks_to_samples(
+        self,
+        flat_mask: torch.Tensor,
+        log_p: torch.Tensor,
+        num_vis_u: list[int],
+        uniq_image_counts: list[int],
+        b_uniq: int,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Regroup image-level mask/log_prob chunks from compute_mask into sample-level lists."""
+        image_mask_chunks = list(torch.split(flat_mask, [int(i) // 4 for i in num_vis_u]))
+
+        per_sample_masks: list[torch.Tensor] = []
+        per_sample_logps: list[torch.Tensor] = []
+        ptr = 0
+        for img_count in uniq_image_counts:
+            cur_chunks = image_mask_chunks[ptr : ptr + img_count]
+            if len(cur_chunks) != img_count:
+                raise RuntimeError(
+                    "[GRPO multi-image mask regroup] not enough image mask chunks: "
+                    f"ptr={ptr}, img_count={img_count}, total_chunks={len(image_mask_chunks)}"
+                )
+            per_sample_masks.append(torch.cat(cur_chunks, dim=0))
+            per_sample_logps.append(log_p[ptr : ptr + img_count].sum())
+            ptr += img_count
+
+        if ptr != len(image_mask_chunks):
+            raise RuntimeError(
+                "[GRPO multi-image mask regroup] unused image mask chunks: "
+                f"ptr={ptr}, total_chunks={len(image_mask_chunks)}, "
+                f"uniq_image_counts={uniq_image_counts}"
+            )
+        if len(per_sample_masks) != b_uniq:
+            raise RuntimeError(
+                "[GRPO multi-image mask regroup] sample count mismatch: "
+                f"per_sample_masks={len(per_sample_masks)}, b_uniq={b_uniq}"
+            )
+
+        return per_sample_masks, per_sample_logps
+
+    def _assign_sample_masks_to_rows(
+        self,
+        visual_mask_rows: torch.Tensor,
+        mask_log_probs: torch.Tensor,
+        per_sample_masks: list[torch.Tensor],
+        per_sample_logps: list[torch.Tensor],
+        imb_full: torch.Tensor,
+        b_uniq: int,
+        g: int,
+        gi: int,
+        uniq_image_counts: list[int],
+        num_vis_u: list[int],
+    ) -> None:
+        for j in range(b_uniq):
+            row = j * g + gi
+            vis_idx = imb_full[row]
+            if int(vis_idx.sum().item()) != int(per_sample_masks[j].numel()):
+                raise RuntimeError(
+                    "[GRPO multi-image mask assignment] length mismatch: "
+                    f"sample={j}, image_tokens={int(vis_idx.sum().item())}, "
+                    f"mask_len={int(per_sample_masks[j].numel())}, "
+                    f"uniq_image_counts={uniq_image_counts}, "
+                    f"num_vis_u={num_vis_u}"
+                )
+            visual_mask_rows[row, vis_idx] = per_sample_masks[j]
+            mask_log_probs[row] = per_sample_logps[j]
+
+    def _generate_and_score_completions_pruning_adaptor(
+        self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
+    ) -> dict[str, Union[torch.Tensor, Any]]:
+        """剪枝 adaptor GRPO：每个样本算一次 adaptor_delta，对 G 组生成各采样一次 mask+log_prob，再一次性 generate，损失为 -mean(A.detach() * log_prob)。"""
+        if self.use_trajectory_grpo:
+            return self._generate_and_score_completions_pruning_trajectory(inputs)
+        return self._generate_and_score_completions_pruning_single_ratio(inputs)
+
+    def _generate_and_score_completions_pruning_single_ratio(
+        self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
+    ) -> dict[str, Union[torch.Tensor, Any]]:
+        batch = self._prepare_pruning_adaptor_batch(inputs)
+        uniq_image_counts = batch["uniq_image_counts"]
+        device = batch["device"]
+        g = batch["g"]
+        b = batch["b"]
+        b_uniq = batch["b_uniq"]
+        root = batch["root"]
+        vl_core = batch["vl_core"]
+        importance_u = batch["importance_u"]
+        imb_full = batch["imb_full"]
+        num_vis_u = batch["num_vis_u"]
+        input_ids = batch["input_ids"]
+        attention_mask = batch["attention_mask"]
+        pixel_values = batch["pixel_values"]
+        image_grid_thw = batch["image_grid_thw"]
+        mm_token_type_ids = batch["mm_token_type_ids"]
+
+        visual_mask_rows = torch.zeros_like(imb_full, dtype=torch.bool)
+        mask_log_probs = torch.zeros(b, device=device, dtype=importance_u.dtype)
+        for gi in range(g):
+            flat_mask, log_p = vl_core.pruning_adaptor.compute_mask(
+                importance_u,
+                vl_core.keep_ratio,
+                num_vis_u,
+                training=self.model.training,
+                gumbel_rank_temperature=getattr(self.args, "gumbel_rank_temperature", 1.0),
+            )
+
+            per_sample_masks, per_sample_logps = self._regroup_image_level_masks_to_samples(
+                flat_mask, log_p, num_vis_u, uniq_image_counts, b_uniq
+            )
+            self._assign_sample_masks_to_rows(
+                visual_mask_rows,
+                mask_log_probs,
+                per_sample_masks,
+                per_sample_logps,
+                imb_full,
+                b_uniq,
+                g,
+                gi,
+                uniq_image_counts,
+                num_vis_u,
+            )
+
+        prompt_completion_ids = self._run_pruning_adaptor_generate(
+            root,
+            vl_core,
+            visual_mask_rows,
+            input_ids,
+            attention_mask,
+            pixel_values,
+            image_grid_thw,
+            mm_token_type_ids,
+        )
+        decoded = self._decode_pruning_completions(
+            prompt_completion_ids, input_ids.size(1), attention_mask, device
+        )
+        rewards_per_func = self._calculate_rewards(
+            inputs,
+            decoded["completions_text"],
+            decoded["completion_ids_list"],
+            pruning_context={
+                "inputs": inputs,
+                "visual_mask_rows": visual_mask_rows,
+                "imb_full": imb_full,
+                "image_grid_thw": image_grid_thw,
+                "num_generations": self.num_generations,
+            },
+        )
+        rewards = (
+            rewards_per_func * self.reward_weights.to(device).unsqueeze(0)
+        ).nansum(dim=1)
+
+        mode = "train" if self.model.training else "eval"
+        for i, reward_func_name in enumerate(self.reward_func_names):
+            mean_rewards = torch.nanmean(rewards_per_func[:, i]).item()
+            self._metrics[mode][f"rewards/{reward_func_name}/mean"].append(mean_rewards)
+            std_rewards = nanstd(rewards_per_func[:, i]).item()
+            self._metrics[mode][f"rewards/{reward_func_name}/std"].append(std_rewards)
+        for i, name in enumerate(self.reward_func_names):
+            self._textual_logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
+
+        return self._finalize_pruning_adaptor_scoring(
+            inputs, batch, decoded, visual_mask_rows, mask_log_probs, rewards
+        )
+
+    def _generate_and_score_completions_pruning_trajectory(
+        self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
+    ) -> dict[str, Union[torch.Tensor, Any]]:
+        """Trajectory GRPO: one Gumbel ranking → nested masks at each keep ratio → generate & reward per step."""
+        batch = self._prepare_pruning_adaptor_batch(inputs)
+        uniq_image_counts = batch["uniq_image_counts"]
+        device = batch["device"]
+        g = batch["g"]
+        b = batch["b"]
+        b_uniq = batch["b_uniq"]
+        root = batch["root"]
+        vl_core = batch["vl_core"]
+        importance_u = batch["importance_u"]
+        imb_full = batch["imb_full"]
+        num_vis_u = batch["num_vis_u"]
+        input_ids = batch["input_ids"]
+        attention_mask = batch["attention_mask"]
+        pixel_values = batch["pixel_values"]
+        image_grid_thw = batch["image_grid_thw"]
+        mm_token_type_ids = batch["mm_token_type_ids"]
+
+        num_steps = len(self.trajectory_keep_ratios)
+        visual_masks_by_step = [torch.zeros_like(imb_full, dtype=torch.bool) for _ in range(num_steps)]
+        mask_log_probs = torch.zeros(b, device=device, dtype=importance_u.dtype)
+
+        gumbel_tau = getattr(self.args, "gumbel_rank_temperature", 1.0)
+        for gi in range(g):
+            flat_masks_per_ratio, log_p = vl_core.pruning_adaptor.compute_trajectory_masks(
+                importance_u,
+                self.trajectory_keep_ratios,
+                num_vis_u,
+                training=self.model.training,
+                gumbel_rank_temperature=gumbel_tau,
+            )
+            per_sample_masks_per_ratio: list[list[torch.Tensor]] = []
+            per_sample_logps: list[torch.Tensor] = []
+            for flat_mask in flat_masks_per_ratio:
+                sample_masks, sample_logps = self._regroup_image_level_masks_to_samples(
+                    flat_mask, log_p, num_vis_u, uniq_image_counts, b_uniq
+                )
+                per_sample_masks_per_ratio.append(sample_masks)
+                if not per_sample_logps:
+                    per_sample_logps = sample_logps
+
+            for j in range(b_uniq):
+                row = j * g + gi
+                vis_idx = imb_full[row]
+                mask_log_probs[row] = per_sample_logps[j]
+                for step_idx in range(num_steps):
+                    sample_mask = per_sample_masks_per_ratio[step_idx][j]
+                    if int(vis_idx.sum().item()) != int(sample_mask.numel()):
+                        raise RuntimeError(
+                            "[GRPO multi-image trajectory mask assignment] length mismatch: "
+                            f"sample={j}, step={step_idx}, image_tokens={int(vis_idx.sum().item())}, "
+                            f"mask_len={int(sample_mask.numel())}, "
+                            f"uniq_image_counts={uniq_image_counts}, num_vis_u={num_vis_u}"
+                        )
+                    visual_masks_by_step[step_idx][row, vis_idx] = sample_mask
+
+        step_weights = self.trajectory_step_reward_weights.to(device)
+        weighted_rewards = torch.zeros(b, device=device, dtype=torch.float32)
+        step_reward_tensors: list[torch.Tensor] = []
+        last_decoded: Optional[dict[str, Any]] = None
+        last_visual_mask_rows: Optional[torch.Tensor] = None
+        last_rewards_per_func: Optional[torch.Tensor] = None
+
+        for step_idx, (keep_ratio, step_weight) in enumerate(
+            zip(self.trajectory_keep_ratios, step_weights)
+        ):
+            visual_mask_rows = visual_masks_by_step[step_idx]
+            prompt_completion_ids = self._run_pruning_adaptor_generate(
+                root,
+                vl_core,
+                visual_mask_rows,
+                input_ids,
+                attention_mask,
+                pixel_values,
+                image_grid_thw,
+                mm_token_type_ids,
+            )
+            decoded = self._decode_pruning_completions(
+                prompt_completion_ids, input_ids.size(1), attention_mask, device
+            )
+            rewards_per_func = self._calculate_rewards(
+                inputs,
+                decoded["completions_text"],
+                decoded["completion_ids_list"],
+                pruning_context={
+                    "inputs": inputs,
+                    "visual_mask_rows": visual_mask_rows,
+                    "imb_full": imb_full,
+                    "image_grid_thw": image_grid_thw,
+                    "num_generations": self.num_generations,
+                    "trajectory_step": step_idx,
+                    "trajectory_keep_ratio": keep_ratio,
+                },
+            )
+            step_rewards = (
+                rewards_per_func * self.reward_weights.to(device).unsqueeze(0)
+            ).nansum(dim=1)
+            step_reward_tensors.append(step_rewards)
+            weighted_rewards = weighted_rewards + step_weight * step_rewards
+            last_decoded = decoded
+            last_visual_mask_rows = visual_mask_rows
+            last_rewards_per_func = rewards_per_func
+
+        assert last_decoded is not None and last_visual_mask_rows is not None and last_rewards_per_func is not None
+
+        mode = "train" if self.model.training else "eval"
+        self._metrics[mode]["trajectory/num_steps"].append(float(num_steps))
+        for i, reward_func_name in enumerate(self.reward_func_names):
+            mean_rewards = torch.nanmean(last_rewards_per_func[:, i]).item()
+            self._metrics[mode][f"rewards/{reward_func_name}/mean"].append(mean_rewards)
+            std_rewards = nanstd(last_rewards_per_func[:, i]).item()
+            self._metrics[mode][f"rewards/{reward_func_name}/std"].append(std_rewards)
+            self._textual_logs["rewards"][reward_func_name].extend(last_rewards_per_func[:, i].tolist())
+
+        return self._finalize_pruning_adaptor_scoring(
+            inputs,
+            batch,
+            last_decoded,
+            last_visual_mask_rows,
+            mask_log_probs,
+            weighted_rewards,
+            step_rewards=step_reward_tensors,
+        )
 
     def _generate_and_score_completions(
         self, inputs: list[dict[str, Union[torch.Tensor, Any]]]

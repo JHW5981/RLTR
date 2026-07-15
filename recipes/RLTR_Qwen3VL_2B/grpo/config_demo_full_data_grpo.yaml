@@ -292,25 +292,6 @@ dataset_mixture:
     - image_path
     - image_uri
     weight: 1.0
-  - id: /mnt/inaisfs/home/hbysci/sci_9/RLTR/data/MIX_NORM_PATHIMG/mantis_nlvr2_val4k_mixable
-    split: validation
-    columns:
-    - question
-    - answer
-    - fullAnswer
-    - answers
-    - source
-    - sample_type
-    - reward_type
-    - image_id
-    - question_id
-    - target_bboxes
-    - support_bboxes
-    - target_object_names
-    - support_object_names
-    - image_path
-    - image_uri
-    weight: 1.0
   seed: 42
   test_split_size: 0.1
 
@@ -320,6 +301,10 @@ run_name: rltr-grpo-full-data-block4-arch-norm-res-match-only
 use_pruning_adaptor_grpo: true
 # Plackett-Luce Gumbel-top-k temperature; lower → sharper ranking, less noise-dominated selection.
 gumbel_rank_temperature: 0.5
+# Trajectory GRPO: nested masks at multiple keep ratios per Gumbel sample (see use_trajectory_grpo).
+use_trajectory_grpo: true
+trajectory_keep_ratios: [0.5, 0.3, 0.1, 0.05]
+trajectory_step_reward_weights: [0.1, 0.2, 0.3, 0.4]
 ddp_find_unused_parameters: true
 bf16: true
 gradient_accumulation_steps: 5
@@ -349,7 +334,7 @@ vllm_gpu_memory_utilization: 0.7
 push_to_hub: false
 report_to:
 - wandb
-wandb_entity: cheungjun937-sjtu
+wandb_entity: jhw15763365981
 wandb_project: rltr-full-data-multi
 save_total_limit: 3
 save_strategy: steps
@@ -360,10 +345,8 @@ do_eval: true
 wandb_run_group: RLTR_Qwen3VL_2B-GRPO
 reward_funcs:
 - rltr_match
-- bbox_iou
 reward_weights:
 - 1.0
-- 0.1
 seed: 42
 use_liger_kernel: false
 loss_type: chunked_nll

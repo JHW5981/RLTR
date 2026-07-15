@@ -352,6 +352,7 @@ def _mix_norm_get_image_path(example: dict) -> str | None:
     paths = _mix_norm_get_image_paths(example)
     return paths[0] if paths else None
 
+
 def _mix_norm_get_image_paths(example: dict) -> list[str]:
     """
     Return one or more local image paths from MIX_NORM fields.
@@ -410,6 +411,7 @@ def _mix_norm_get_image_paths(example: dict) -> list[str]:
     if isinstance(image_value, dict) and image_value.get("path"):
         return normalize(image_value.get("path"))
     return normalize(image_value)
+
 
 def _make_conversation_auto_mix(example: dict, prompt_column: str = "question") -> dict:
     """
@@ -500,4 +502,3 @@ def convert_mix_norm_to_sft(
         "messages": messages,
         "images": image_paths,
     }
-

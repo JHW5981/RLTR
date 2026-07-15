@@ -18,8 +18,6 @@ Core algorithm
 
 from __future__ import annotations
 
-import math
-
 import warnings
 from typing import Optional, Union
 
@@ -351,249 +349,6 @@ def _compact_prefill_for_inference(
     )
 
 
-
-def _infer_merged_grid_hw(grid_thw_b: torch.Tensor, num_vis: int) -> tuple[int, int, int]:
-    """Infer merged visual-token grid (T, H, W) from Qwen-style image_grid_thw."""
-    t, h, w = [int(x) for x in grid_thw_b.detach().cpu().tolist()]
-
-    for merge in (2, 4, 1, 8):
-        if h % merge == 0 and w % merge == 0:
-            gh, gw = h // merge, w // merge
-            if t * gh * gw == num_vis:
-                return t, gh, gw
-
-    # Fallback for unexpected grids: choose a factorization close to the raw aspect.
-    best = None
-    target_aspect = w / max(h, 1)
-    for gh in range(1, int(math.sqrt(max(num_vis, 1))) + 2):
-        if num_vis % gh != 0:
-            continue
-        gw = num_vis // gh
-        err = abs((gw / max(gh, 1)) - target_aspect)
-        if best is None or err < best[0]:
-            best = (err, gh, gw)
-    if best is None:
-        return 1, 1, max(1, num_vis)
-    return 1, int(best[1]), int(best[2])
-
-
-def _build_region_pool_mask(
-    importance_b: torch.Tensor,
-    grid_thw_b: torch.Tensor,
-    pool_ratio: float = 0.25,
-    max_regions_per_side: int = 4,
-    candidates_per_region: int = 2,
-) -> torch.Tensor:
-    """Build a spatial candidate pool by selecting high-score tokens per grid region.
-
-    This is a candidate pool, not a hard keep mask. compute_mask() samples from it.
-    """
-    device = importance_b.device
-    num_vis = int(importance_b.numel())
-    t, gh, gw = _infer_merged_grid_hw(grid_thw_b, num_vis)
-
-    pool_ratio = max(0.0, min(1.0, float(pool_ratio)))
-    pool_budget = max(1, int(round(num_vis * pool_ratio))) if pool_ratio > 0 else 0
-    mask = torch.zeros(num_vis, dtype=torch.bool, device=device)
-    if pool_budget <= 0 or num_vis <= 0:
-        return mask
-
-    score = importance_b.detach()
-    r_side = max(1, min(int(max_regions_per_side), gh, gw))
-    rh, rw = r_side, r_side
-    picks = []
-
-    for ti in range(t):
-        offset = ti * gh * gw
-        for ry in range(rh):
-            y0 = int(round(ry * gh / rh))
-            y1 = int(round((ry + 1) * gh / rh))
-            y1 = max(y0 + 1, y1)
-            for rx in range(rw):
-                x0 = int(round(rx * gw / rw))
-                x1 = int(round((rx + 1) * gw / rw))
-                x1 = max(x0 + 1, x1)
-
-                idxs = []
-                for y in range(y0, y1):
-                    for x in range(x0, x1):
-                        if y < gh and x < gw:
-                            idx = offset + y * gw + x
-                            if idx < num_vis:
-                                idxs.append(idx)
-
-                if not idxs:
-                    continue
-
-                idx = torch.tensor(idxs, dtype=torch.long, device=device)
-                kk = min(max(1, int(candidates_per_region)), idx.numel())
-                local = idx[torch.topk(score[idx], kk).indices]
-                picks.append(local)
-
-    if picks:
-        picks = torch.cat(picks)
-        if picks.numel() > pool_budget:
-            picks = picks[torch.topk(score[picks], pool_budget).indices]
-        mask[picks] = True
-
-    return mask
-
-
-def _build_region_pool_masks(
-    importance: torch.Tensor,
-    image_grid_thw: torch.Tensor,
-    num_vis_per_sample: list[int],
-    pool_ratio: float = 0.25,
-    max_regions_per_side: int = 4,
-    candidates_per_region: int = 2,
-) -> list[torch.Tensor]:
-    splits = torch.split(importance, [i // 4 for i in num_vis_per_sample])
-    return [
-        _build_region_pool_mask(
-            imp_b,
-            grid_b,
-            pool_ratio=pool_ratio,
-            max_regions_per_side=max_regions_per_side,
-            candidates_per_region=candidates_per_region,
-        )
-        for imp_b, grid_b in zip(splits, image_grid_thw)
-    ]
-
-
-def _group_image_chunks_by_sample(
-    split_sizes: list[int],
-    image_token_sums: list[int] | None,
-) -> list[list[int]]:
-    if image_token_sums is None:
-        return [[i] for i in range(len(split_sizes))]
-
-    groups: list[list[int]] = []
-    ptr = 0
-    for expected in image_token_sums:
-        expected = int(expected)
-        cur: list[int] = []
-        total = 0
-        while ptr < len(split_sizes) and total < expected:
-            cur.append(ptr)
-            total += int(split_sizes[ptr])
-            ptr += 1
-        if total != expected:
-            raise RuntimeError(
-                "[RLTR-C] image-grid regroup failed: "
-                f"expected={expected}, collected={total}, "
-                f"split_sizes={split_sizes}, image_token_sums={image_token_sums}"
-            )
-        groups.append(cur)
-
-    if ptr != len(split_sizes):
-        raise RuntimeError(
-            "[RLTR-C] unused image chunks after regroup: "
-            f"ptr={ptr}, num_chunks={len(split_sizes)}, "
-            f"split_sizes={split_sizes}, image_token_sums={image_token_sums}"
-        )
-
-    return groups
-
-
-def _allocate_by_weights_with_capacity(
-    weights: torch.Tensor,
-    capacity: list[int],
-    total: int,
-) -> list[int]:
-    total = int(total)
-    if total <= 0:
-        return [0 for _ in capacity]
-
-    device = weights.device
-    cap = torch.tensor(capacity, dtype=torch.long, device=device)
-    if int(cap.sum().item()) <= total:
-        return cap.cpu().tolist()
-
-    w = weights.float().clamp_min(0)
-    if float(w.sum().item()) <= 0:
-        w = torch.ones_like(w)
-    w = w / w.sum()
-
-    raw = w * total
-    out = torch.minimum(torch.floor(raw).long(), cap)
-    remain = total - int(out.sum().item())
-    frac = raw - torch.floor(raw)
-
-    while remain > 0:
-        valid = out < cap
-        if not bool(valid.any()):
-            break
-        score = frac.masked_fill(~valid, -1e9)
-        idx = int(torch.argmax(score).item())
-        out[idx] += 1
-        frac[idx] = 0.0
-        remain -= 1
-
-    return out.cpu().tolist()
-
-
-def _allocate_multi_image_keep_counts_C_global_min(
-    importance_splits: list[torch.Tensor],
-    split_sizes: list[int],
-    image_token_sums: list[int] | None,
-    keep_ratio: float,
-    min_image_ratio: float = 0.05,
-    image_score_top_m: int = 8,
-    image_score_tau: float = 1.0,
-) -> list[int]:
-    if image_token_sums is None:
-        return [max(1, min(int(n), int(int(n) * keep_ratio))) for n in split_sizes]
-
-    groups = _group_image_chunks_by_sample(split_sizes, image_token_sums)
-    keep_counts = [0 for _ in split_sizes]
-
-    for group in groups:
-        ns = [int(split_sizes[i]) for i in group]
-        n_total = int(sum(ns))
-        k_total = max(1, min(n_total, int(n_total * keep_ratio)))
-
-        mins = [max(1, min(n, int(n * float(min_image_ratio)))) for n in ns]
-
-        if sum(mins) > k_total:
-            vals = []
-            for i in group:
-                imp = importance_splits[i].detach().float()
-                kk = min(max(1, int(image_score_top_m)), int(imp.numel()))
-                vals.append(torch.topk(imp, kk).values.mean())
-            scores = torch.stack(vals)
-            weights = torch.softmax(scores / max(float(image_score_tau), 1e-6), dim=0)
-            alloc = _allocate_by_weights_with_capacity(weights, ns, k_total)
-            for idx, k in zip(group, alloc):
-                keep_counts[idx] = max(1, min(int(split_sizes[idx]), int(k)))
-            continue
-
-        remain = int(k_total - sum(mins))
-        extra = [0 for _ in group]
-        capacity = [n - m for n, m in zip(ns, mins)]
-        candidates: list[tuple[float, int]] = []
-
-        for local_i, global_i in enumerate(group):
-            imp = importance_splits[global_i].detach().float()
-            m = int(mins[local_i])
-            if int(imp.numel()) <= m:
-                continue
-            vals = torch.sort(imp, descending=True).values[m:]
-            candidates.extend((float(v.item()), local_i) for v in vals)
-
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for _, local_i in candidates:
-            if remain <= 0:
-                break
-            if extra[local_i] < capacity[local_i]:
-                extra[local_i] += 1
-                remain -= 1
-
-        alloc = [m + e for m, e in zip(mins, extra)]
-        for idx, k in zip(group, alloc):
-            keep_counts[idx] = max(1, min(int(split_sizes[idx]), int(k)))
-
-    return keep_counts
-
 class PruningAdaptorBlock(nn.Module):
     """Pre-RMSNorm vision self-attention + cross-attention to full input embeddings."""
 
@@ -716,127 +471,100 @@ class VisionTokenPruningAdaptor(nn.Module):
         training: bool = True,
         use_ste: bool = False,
         gumbel_rank_temperature: float = 1.0,
-        spatial_pool_masks: list[torch.Tensor] | None = None,
-        spatial_quota: float = 0.25,
-        spatial_prior_alpha: float = 1.0,
-        spatial_prior_bias: float = 1.0,
-        image_token_sums: list[int] | None = None,
-        min_image_ratio: float = 0.05,
-        image_score_top_m: int = 8,
-        image_score_tau: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        split_sizes = [i // 4 for i in num_vis_per_sample]
-        importance_splits = list(torch.split(importance, split_sizes))
-        keep_counts = _allocate_multi_image_keep_counts_C_global_min(
-            importance_splits=importance_splits,
-            split_sizes=split_sizes,
-            image_token_sums=image_token_sums,
-            keep_ratio=keep_ratio,
-            min_image_ratio=min_image_ratio,
-            image_score_top_m=image_score_top_m,
-            image_score_tau=image_score_tau,
-        )
+        importance_splits = torch.split(importance, [i // 4 for i in num_vis_per_sample])
 
         all_masks, all_log_probs = [], []
-
-        for b, importance_b in enumerate(importance_splits):
-            device = importance_b.device
+        for importance_b in importance_splits:
             num_vis = importance_b.shape[0]
-            k = max(1, min(num_vis, int(keep_counts[b])))
+            k = max(1, int(num_vis * keep_ratio))
             rank_logits_b = _importance_to_rank_logits(importance_b)
 
-            spatial_pool = (
-                spatial_pool_masks[b].to(device=device).bool()
-                if spatial_pool_masks is not None
-                else torch.zeros(num_vis, dtype=torch.bool, device=device)
-            )
-            if spatial_pool.numel() != num_vis:
-                raise ValueError(
-                    f"spatial_pool_masks[{b}] has {spatial_pool.numel()} tokens, "
-                    f"but importance split has {num_vis} tokens."
+            if use_ste:
+                # SFT: forward = hard top-k, backward = relaxed softmax surrogate.
+                mask_b = straight_through_topk_keep(rank_logits_b, k)
+                log_prob_b = torch.tensor(0.0, device=importance_b.device)
+            elif training:
+                tau = max(float(gumbel_rank_temperature), 1e-8)
+                rank_logits_scaled = rank_logits_b / tau
+                gumbel_noise = -torch.log(-torch.log(torch.rand_like(rank_logits_b).clamp(min=1e-8)))
+                perturbed = rank_logits_scaled + gumbel_noise
+                _, selected_indices = torch.topk(
+                    perturbed,
+                    k,
+                    dim=0,
+                    sorted=True,
                 )
 
-            k_spatial = int(round(k * float(spatial_quota))) if spatial_pool.any() else 0
-            k_spatial = max(0, min(k_spatial, int(spatial_pool.sum().item()), k))
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
+                mask_b[selected_indices] = True
 
-            selected_parts = []
-            log_probs = []
-
-            prior_bias = torch.zeros(num_vis, device=device, dtype=rank_logits_b.dtype)
-            if spatial_pool.any() and float(spatial_prior_alpha) > 0:
-                prior_bias[spatial_pool] = float(spatial_prior_alpha) * float(spatial_prior_bias)
-
-            def sample_from_candidates(
-                candidate_idx: torch.Tensor,
-                kk: int,
-                extra_bias: torch.Tensor | None = None,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                if kk <= 0 or candidate_idx.numel() == 0:
-                    return (
-                        torch.empty(0, dtype=torch.long, device=device),
-                        torch.tensor(0.0, device=device, dtype=importance_b.dtype),
-                    )
-
-                kk = min(int(kk), int(candidate_idx.numel()))
-                logits = rank_logits_b[candidate_idx]
-                if extra_bias is not None:
-                    logits = logits + extra_bias[candidate_idx].to(logits.dtype)
-
-                if use_ste:
-                    local_pick = torch.topk(logits, kk, dim=0).indices
-                    return candidate_idx[local_pick], torch.tensor(0.0, device=device, dtype=importance_b.dtype)
-
-                if training:
-                    tau = max(float(gumbel_rank_temperature), 1e-8)
-                    logits_scaled = logits / tau
-                    gumbel_noise = -torch.log(-torch.log(torch.rand_like(logits).clamp(min=1e-8)))
-                    local_pick = torch.topk(logits_scaled + gumbel_noise, kk, dim=0).indices
-                    log_prob = self._plackett_luce_log_prob(logits_scaled, local_pick)
-                    return candidate_idx[local_pick], log_prob
-
-                local_pick = torch.topk(logits, kk, dim=0).indices
-                return candidate_idx[local_pick], torch.tensor(0.0, device=device, dtype=importance_b.dtype)
-
-            # 1. Spatial quota path: sample from spatial pool, not hard keep.
-            if k_spatial > 0:
-                spatial_idx = torch.nonzero(spatial_pool, as_tuple=False).flatten()
-                picked_spatial, logp_spatial = sample_from_candidates(
-                    spatial_idx,
-                    k_spatial,
-                    extra_bias=prior_bias,
+                log_prob_b = self._plackett_luce_log_prob(
+                    rank_logits_scaled,
+                    selected_indices,
                 )
-                selected_parts.append(picked_spatial)
-                log_probs.append(logp_spatial)
+            else:
+                _, selected_indices = torch.topk(importance_b, k, dim=0)
+                selected_indices_sorted, _ = torch.sort(selected_indices)
 
-            selected_so_far = (
-                torch.cat(selected_parts)
-                if selected_parts
-                else torch.empty(0, dtype=torch.long, device=device)
-            )
-            selected_mask = torch.zeros(num_vis, dtype=torch.bool, device=device)
-            selected_mask[selected_so_far] = True
-
-            # 2. Remaining budget: sample from all not-yet-selected tokens.
-            k_rest = k - int(selected_mask.sum().item())
-            rest_idx = torch.nonzero(~selected_mask, as_tuple=False).flatten()
-            picked_rest, logp_rest = sample_from_candidates(
-                rest_idx,
-                k_rest,
-                extra_bias=prior_bias,
-            )
-            selected_parts.append(picked_rest)
-            log_probs.append(logp_rest)
-
-            selected = torch.cat(selected_parts) if selected_parts else selected_so_far
-            selected = selected[:k]
-
-            mask_b = torch.zeros(num_vis, dtype=torch.bool, device=device)
-            mask_b[selected] = True
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
+                mask_b[selected_indices_sorted] = True
+                log_prob_b = torch.tensor(0.0, device=importance_b.device)
 
             all_masks.append(mask_b)
-            all_log_probs.append(torch.stack(log_probs).sum())
+            all_log_probs.append(log_prob_b)
 
         return torch.cat(all_masks, dim=0), torch.stack(all_log_probs)
+
+    def compute_trajectory_masks(
+        self,
+        importance: torch.Tensor,
+        keep_ratios: list[float],
+        num_vis_per_sample: list[int],
+        training: bool = True,
+        gumbel_rank_temperature: float = 1.0,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """One Gumbel perturbation per sample; nested top-k masks at each keep ratio."""
+        if not keep_ratios:
+            raise ValueError("keep_ratios must be non-empty.")
+
+        split_sizes = [i // 4 for i in num_vis_per_sample]
+        importance_splits = torch.split(importance, split_sizes)
+        min_ratio = min(keep_ratios)
+
+        masks_per_ratio: list[list[torch.Tensor]] = [[] for _ in keep_ratios]
+        all_log_probs: list[torch.Tensor] = []
+
+        for importance_b in importance_splits:
+            num_vis = importance_b.shape[0]
+            rank_logits_b = _importance_to_rank_logits(importance_b)
+
+            if training:
+                tau = max(float(gumbel_rank_temperature), 1e-8)
+                rank_logits_scaled = rank_logits_b / tau
+                gumbel_noise = -torch.log(-torch.log(torch.rand_like(rank_logits_b).clamp(min=1e-8)))
+                perturbed = rank_logits_scaled + gumbel_noise
+            else:
+                rank_logits_scaled = rank_logits_b
+                perturbed = importance_b
+
+            for ratio_idx, keep_ratio in enumerate(keep_ratios):
+                k = max(1, int(num_vis * keep_ratio))
+                _, selected_indices = torch.topk(perturbed, k, dim=0, sorted=True)
+                mask_b = torch.zeros(num_vis, dtype=torch.bool, device=importance_b.device)
+                mask_b[selected_indices] = True
+                masks_per_ratio[ratio_idx].append(mask_b)
+
+            k_min = max(1, int(num_vis * min_ratio))
+            _, selected_min = torch.topk(perturbed, k_min, dim=0, sorted=True)
+            if training:
+                log_prob_b = self._plackett_luce_log_prob(rank_logits_scaled, selected_min)
+            else:
+                log_prob_b = torch.tensor(0.0, device=importance_b.device)
+            all_log_probs.append(log_prob_b)
+
+        flat_masks_per_ratio = [torch.cat(masks, dim=0) for masks in masks_per_ratio]
+        return flat_masks_per_ratio, torch.stack(all_log_probs)
 
     @staticmethod
     def _plackett_luce_log_prob(logits: torch.Tensor, selected_indices: torch.Tensor) -> torch.Tensor:
@@ -1138,29 +866,12 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
         num_vis_full = torch.prod(image_grid_thw, dim=1).tolist()
         use_ste = training and getattr(self, "_pruning_adaptor_sft_train", False)
 
-        spatial_pool = _build_region_pool_masks(
-            importance,
-            image_grid_thw,
-            num_vis_full,
-            pool_ratio=float(_get_attr(self, "spatial_pool_ratio", 0.25)),
-            max_regions_per_side=int(_get_attr(self, "spatial_max_regions_per_side", 4)),
-            candidates_per_region=int(_get_attr(self, "spatial_candidates_per_region", 2)),
-        )
-
         flat_mask, _ = self.pruning_adaptor.compute_mask(
             importance,
             self.keep_ratio,
             num_vis_full,
             training=training,
             use_ste=use_ste,
-            spatial_pool_masks=spatial_pool,
-            spatial_quota=float(_get_attr(self, "spatial_quota", 0.25)),
-            spatial_prior_alpha=float(_get_attr(self, "spatial_prior_alpha", 1.0)),
-            spatial_prior_bias=float(_get_attr(self, "spatial_prior_bias", 1.0)),
-            image_token_sums=[int(x.item()) for x in image_token_bool.sum(dim=1)],
-            min_image_ratio=float(_get_attr(self, "min_image_ratio", 0.05)),
-            image_score_top_m=int(_get_attr(self, "image_score_top_m", 8)),
-            image_score_tau=float(_get_attr(self, "image_score_tau", 1.0)),
         )
         device = inputs_embeds.device
         flat_mask = flat_mask.to(device=device)
@@ -1171,22 +882,6 @@ class RLTRQwen3VLModel(_Qwen3VLModel):
             device=device,
         )
         image_token_bool = image_token_bool.to(device=device)
-
-        per_image_masks = list(torch.split(flat_mask, [i // 4 for i in num_vis_full]))
-
-        img_ptr = 0
-        for j in range(inputs_embeds.size(0)):
-            expected_n = int(image_token_bool[j].sum().item())
-
-            chunks = []
-            total = 0
-            while img_ptr < len(per_image_masks) and total < expected_n:
-                chunks.append(per_image_masks[img_ptr])
-                total += int(per_image_masks[img_ptr].numel())
-                img_ptr += 1
-
-            sample_mask = torch.cat(chunks, dim=0)
-            visual_mask_rows[j, image_token_bool[j]] = sample_mask
 
         # image_grid_thw is per image, while image_token_bool is per batch sample.
         # For multi-image samples such as NLVR2, regroup image-level mask chunks
@@ -1448,15 +1143,6 @@ class RLTRQwen3VLForConditionalGeneration(_Qwen3VLForConditionalGeneration):
         self.model._pruning_adaptor_sft_train = False
         self.model.visual_mask = None
         self.model.image_token_mask = None
-        self.model.spatial_pool_ratio = float(_get_attr(config, "spatial_pool_ratio", 0.25))
-        self.model.spatial_quota = float(_get_attr(config, "spatial_quota", 0.25))
-        self.model.spatial_prior_alpha = float(_get_attr(config, "spatial_prior_alpha", 1.0))
-        self.model.spatial_prior_bias = float(_get_attr(config, "spatial_prior_bias", 1.0))
-        self.model.spatial_max_regions_per_side = int(_get_attr(config, "spatial_max_regions_per_side", 4))
-        self.model.spatial_candidates_per_region = int(_get_attr(config, "spatial_candidates_per_region", 2))
-        self.model.min_image_ratio = float(_get_attr(config, "min_image_ratio", 0.05))
-        self.model.image_score_top_m = int(_get_attr(config, "image_score_top_m", 8))
-        self.model.image_score_tau = float(_get_attr(config, "image_score_tau", 1.0))
         self.model.rltr_physical_drop_inference = bool(
             _get_attr(config, "rltr_physical_drop_inference", True)
         )
